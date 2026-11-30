@@ -1,4 +1,4 @@
-export type ObjectKind = 'CUSTOMER' | 'SUPPLIER';
+export type ObjectKind = 'CUSTOMER' | 'SUPPLIER' | 'EMPLOYEE';
 
 export interface CatalogObject {
   code: string;
@@ -12,6 +12,19 @@ export interface CatalogObject {
   createdAt?: string;
 }
 
+/** Loại phiếu xuất ra (mỗi loại một file mẫu). */
+export type VoucherType = 'RECEIPT' | 'PAYMENT' | 'CASH_RECEIPT' | 'CASH_PAYMENT';
+
+/** Tài khoản ngân hàng của chính công ty (file "Danh sách tài khoản ngân hàng" xuất từ phần mềm kế toán). */
+export interface BankAccount {
+  /** Số tài khoản như khai trong phần mềm kế toán (giữ số 0 ở đầu). */
+  accountNumber: string;
+  bankName: string;
+  branch: string;
+  owner: string;
+  status: string;
+}
+
 export interface AccountingRule {
   id: string;
   /** Từ khóa tìm trong diễn giải (không phân biệt hoa thường, dấu); nhiều từ khóa cách nhau bằng `|`. */
@@ -21,6 +34,13 @@ export interface AccountingRule {
   creditAccount: string;
   objectCode: string;
   reason: string;
+  /**
+   * File xuất: AUTO = theo chiều tiền (vào → Phiếu thu tiền gửi, ra → Phiếu chi tiền gửi);
+   * RECEIPT / PAYMENT = Phiếu thu / chi tiền gửi; CASH_RECEIPT / CASH_PAYMENT = Phiếu thu / chi tiền mặt.
+   */
+  voucherType?: 'AUTO' | VoucherType;
+  /** FIXED = dùng mã đối tượng ghi trong quy tắc; EMPLOYEE = mã của nhân viên có tên trong diễn giải (người chuyển tiền). */
+  objectSource?: 'FIXED' | 'EMPLOYEE';
 }
 
 /** Một dòng trong danh sách chứng từ Bán hàng / Mua hàng hóa, dịch vụ xuất từ phần mềm kế toán. */
@@ -31,6 +51,8 @@ export interface LedgerEntry {
   invoiceNo: string;
   /** Tên khách hàng (bán hàng) hoặc nhà cung cấp (mua hàng). */
   name: string;
+  /** Mã khách hàng / nhà cung cấp trong phần mềm (file có cột "Mã khách hàng" / "Mã nhà cung cấp"). */
+  code?: string;
   total: number;
 }
 
@@ -61,7 +83,21 @@ export interface CompanySettings {
   amountOnlyMatch: 'SUGGEST' | 'AUTO';
   /** Cột "Khớp sổ bán hàng" của khoản thu: hóa đơn cùng số tiền, ngày hạch toán lệch tối đa bấy nhiêu ngày (0 = cùng ngày). */
   sameDayAmountToleranceDays: number;
+  /** Cột "Khớp sổ bán hàng": STRICT = mỗi hóa đơn ghép một khoản, chặn mã đại lý khác; ALL = liệt kê mọi hóa đơn trùng tiền trong hạn ngày. */
+  dayAmountColumnMode: 'STRICT' | 'ALL';
+  /**
+   * Từ khóa loại trừ (cách nhau bằng `|`): giao dịch có diễn giải chứa từ khóa không xuất Phiếu thu / chi
+   * (phí ngân hàng, lãi tiền gửi… hạch toán riêng theo chứng từ ngân hàng / hóa đơn). Sao kê chi tiết vẫn giữ.
+   */
+  excludeKeywords: string;
 }
+
+/**
+ * Mặc định chỉ gồm phí / lãi do ngân hàng tự thu / trả — KHÔNG dùng chữ "lai" đơn lẻ vì "tra lai tien" là hoàn tiền.
+ * Người dùng thêm bớt trong khung công ty.
+ */
+export const DEFAULT_EXCLUDE_KEYWORDS =
+  'thu phi|phi in sao ke|phi tra soat|phi sms|sms banking|phi quan ly tai khoan|phi duy tri|phi thuong nien|interest payment';
 
 export const MAX_TOLERANCE_DAYS = 60;
 
@@ -71,6 +107,10 @@ export interface Company {
   createdAt: string;
   customers: CatalogObject[];
   suppliers: CatalogObject[];
+  /** Danh sách nhân viên (mã + tên) — dùng làm đối tượng khi người chuyển tiền là nhân viên. */
+  employees: CatalogObject[];
+  /** Tài khoản ngân hàng của chính công ty: số TK / tên ngân hàng trên phiếu lấy đúng theo danh sách này. */
+  bankAccounts: BankAccount[];
   rules: AccountingRule[];
   settings: CompanySettings;
   sales: LedgerEntry[];
@@ -94,6 +134,8 @@ export const DEFAULT_SETTINGS: CompanySettings = {
   numbering: { startMode: 'FROM_ONE', receiptStart: 1, paymentStart: 1, resetMode: 'CONTINUOUS' },
   amountOnlyMatch: 'SUGGEST',
   sameDayAmountToleranceDays: 5,
+  dayAmountColumnMode: 'STRICT',
+  excludeKeywords: DEFAULT_EXCLUDE_KEYWORDS,
 };
 
 /**

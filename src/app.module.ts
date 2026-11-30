@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
+import { AuditModule } from './audit/audit.module';
 import { AuthModule } from './auth/auth.module';
 import { CompanyModule } from './company/company.module';
 import { DatabaseModule } from './database/database.service';
@@ -9,11 +10,13 @@ import { InvoiceModule } from './invoice/invoice.module';
 import { KeysModule } from './keys/keys.module';
 import { SessionsModule } from './sessions/sessions.module';
 import { StatementModule } from './statement/statement.module';
+import { TaxPortalModule } from './taxportal/taxportal.module';
 
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
     DatabaseModule,
+    AuditModule,
     AuthModule,
     KeysModule,
     GeminiModule,
@@ -22,6 +25,7 @@ import { StatementModule } from './statement/statement.module';
     CompanyModule,
     ExportModule,
     SessionsModule,
+    TaxPortalModule,
   ],
 })
 export class AppModule {}

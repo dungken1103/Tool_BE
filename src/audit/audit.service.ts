@@ -1,0 +1,154 @@
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { DatabaseService } from '../database/database.service';
+
+export interface AuditEntry {
+  userId?: number | null;
+  userEmail?: string | null;
+  /** Mã hành động, vd "auth.login", "company.rules.save", "export.payments". */
+  action: string;
+  /** Mô tả dễ đọc (tiếng Việt). */
+  summary: string;
+  entityType?: string | null;
+  entityId?: string | null;
+  ip?: string | null;
+  success?: boolean;
+  /** Chi tiết thêm (không chứa mật khẩu / token). */
+  detail?: Record<string, unknown> | null;
+}
+
+export interface AuditRow {
+  id: number;
+  at: string;
+  userId: number | null;
+  userEmail: string | null;
+  action: string;
+  summary: string;
+  entityType: string | null;
+  entityId: string | null;
+  ip: string | null;
+  success: boolean;
+  count: number;
+  detail: Record<string, unknown> | null;
+}
+
+/** Thao tác lặp liên tục (tự lưu phiên mỗi vài giây) gộp thành một dòng nhật ký trong khoảng này. */
+const COALESCE_MINUTES = 10;
+/** Nhật ký giữ tối đa bao lâu. */
+const KEEP_DAYS = 365;
+
+/** Nhật ký thao tác: ai làm gì, lúc nào, trên đối tượng nào. */
+@Injectable()
+export class AuditService implements OnModuleInit {
+  private readonly logger = new Logger(AuditService.name);
+
+  constructor(private readonly database: DatabaseService) {}
+
+  private get pool() {
+    return this.database.pool;
+  }
+
+  async onModuleInit() {
+    try {
+      await this.pool.query(`
+        CREATE TABLE IF NOT EXISTS audit_logs (
+          id BIGSERIAL PRIMARY KEY,
+          at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          first_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          user_id INTEGER,
+          user_email TEXT,
+          action TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          entity_type TEXT,
+          entity_id TEXT,
+          ip TEXT,
+          success BOOLEAN NOT NULL DEFAULT true,
+          count INTEGER NOT NULL DEFAULT 1,
+          detail JSONB
+        );
+        CREATE INDEX IF NOT EXISTS audit_logs_at ON audit_logs (at DESC);
+        CREATE INDEX IF NOT EXISTS audit_logs_entity ON audit_logs (entity_type, entity_id, at DESC);
+        DELETE FROM audit_logs WHERE at < now() - interval '${KEEP_DAYS} days';
+      `);
+    } catch (error) {
+      this.logger.error(`Không tạo được bảng nhật ký (kiểm tra DATABASE_URL): ${error instanceof Error ? error.message : error}`);
+    }
+  }
+
+  /** Ghi nhật ký; lỗi ghi nhật ký không làm hỏng thao tác chính. */
+  async record(entry: AuditEntry, options: { coalesce?: boolean } = {}) {
+    try {
+      const values = [
+        entry.userId ?? null,
+        entry.userEmail ?? null,
+        entry.action,
+        entry.summary.slice(0, 500),
+        entry.entityType ?? null,
+        entry.entityId ?? null,
+        entry.ip ?? null,
+        entry.success ?? true,
+        entry.detail ? JSON.stringify(entry.detail) : null,
+      ];
+      if (options.coalesce) {
+        // Cùng người, cùng hành động, cùng đối tượng trong COALESCE_MINUTES phút → cập nhật dòng cũ (giờ sửa cuối, số lần).
+        const updated = await this.pool.query(
+          `UPDATE audit_logs SET at = now(), count = count + 1, summary = $3, detail = $7::jsonb
+           WHERE id = (
+             SELECT id FROM audit_logs
+             WHERE user_id IS NOT DISTINCT FROM $1::integer AND action = $2 AND entity_type IS NOT DISTINCT FROM $4::text
+               AND entity_id IS NOT DISTINCT FROM $5::text AND success = $6 AND at > now() - interval '${COALESCE_MINUTES} minutes'
+             ORDER BY at DESC LIMIT 1
+           )`,
+          [values[0], values[2], values[3], values[4], values[5], values[7], values[8]],
+        );
+        if (updated.rowCount) return;
+      }
+      await this.pool.query(
+        `INSERT INTO audit_logs (user_id, user_email, action, summary, entity_type, entity_id, ip, success, detail)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
+        values,
+      );
+    } catch (error) {
+      this.logger.warn(`Không ghi được nhật ký: ${error instanceof Error ? error.message : error}`);
+    }
+  }
+
+  async list(filter: { limit?: number; userId?: number; action?: string; entityType?: string; entityId?: string; search?: string }) {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    /** `sql` dùng "$" làm chỗ giữ tham số; mỗi "$" được thay bằng $n của cùng một giá trị. */
+    const add = (sql: string, value: unknown) => {
+      params.push(value);
+      where.push(sql.split('$').join(`$${params.length}`));
+    };
+    if (filter.userId) add('user_id = $', filter.userId);
+    if (filter.action) add('action LIKE $', `${filter.action}%`);
+    if (filter.entityType) add('entity_type = $', filter.entityType);
+    if (filter.entityId) add('entity_id = $', filter.entityId);
+    if (filter.search) add('(summary ILIKE $ OR user_email ILIKE $)', `%${filter.search}%`);
+    params.push(Math.min(Math.max(filter.limit || 200, 1), 1000));
+    const { rows } = await this.pool.query(
+      `SELECT * FROM audit_logs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY at DESC LIMIT $${params.length}`,
+      params,
+    );
+    return rows.map((row): AuditRow => ({
+      id: Number(row.id),
+      at: row.at.toISOString(),
+      userId: row.user_id,
+      userEmail: row.user_email,
+      action: row.action,
+      summary: row.summary,
+      entityType: row.entity_type,
+      entityId: row.entity_id,
+      ip: row.ip,
+      success: row.success,
+      count: row.count,
+      detail: row.detail,
+    }));
+  }
+
+  /** Lần sửa cuối của một đối tượng (vd công ty): ai, lúc nào, làm gì. */
+  async last(entityType: string, entityId: string) {
+    const [row] = await this.list({ entityType, entityId, limit: 1 });
+    return row || null;
+  }
+}

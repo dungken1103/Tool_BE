@@ -1,11 +1,13 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import ExcelJS from 'exceljs';
+import { loadUploadedWorkbook } from '../common/excel-file';
 import { randomUUID } from 'crypto';
 import { promises as fs } from 'fs';
 import * as path from 'path';
 import {
   AccountingRule,
+  BankAccount,
   CatalogObject,
   Company,
   CompanySettings,
@@ -24,7 +26,7 @@ type CatalogField = 'code' | 'name' | 'address' | 'taxCode' | 'phone';
 const HEADER_PATTERNS: [CatalogField, RegExp][] = [
   ['taxCode', /^(mã số thuế|mst)/i],
   ['code', /^mã/i],
-  ['name', /^tên/i],
+  ['name', /^(tên|họ (và )?tên)/i],
   ['address', /địa chỉ/i],
   ['phone', /điện thoại/i],
 ];
@@ -32,7 +34,7 @@ const HEADER_PATTERNS: [CatalogField, RegExp][] = [
 /** Dòng tổng cuối danh mục ("Tổng"); không nhầm với tên "TỔNG CÔNG TY …". */
 const TOTAL_ROW = /^tổng( cộng)?$/i;
 
-type LedgerField = 'date' | 'voucherNo' | 'invoiceNo' | 'name' | 'total';
+type LedgerField = 'date' | 'voucherNo' | 'invoiceNo' | 'code' | 'name' | 'total';
 export type LedgerKind = 'SALES' | 'PURCHASES';
 
 /** Cột của file "Bán hàng" / "Mua hàng hóa, dịch vụ" xuất từ MISA. */
@@ -40,6 +42,8 @@ const LEDGER_PATTERNS: [LedgerField, RegExp][] = [
   ['date', /^ngày hạch toán/i],
   ['voucherNo', /^số chứng từ/i],
   ['invoiceNo', /^số hóa đơn/i],
+  // Cột mã (file mới): "Mã khách hàng" / "Mã nhà cung cấp" — dùng làm mã đối tượng khi xuất phiếu.
+  ['code', /^mã (khách hàng|nhà cung cấp|ncc|kh|đối tượng)$/i],
   ['name', /^(khách hàng|nhà cung cấp|tên khách hàng|tên nhà cung cấp)$/i],
   ['total', /^tổng tiền thanh toán/i],
 ];
@@ -108,6 +112,8 @@ export class CompanyService {
       createdAt: new Date().toISOString(),
       customers: [],
       suppliers: [],
+      employees: [],
+      bankAccounts: [],
       rules: [],
       settings: structuredClone(DEFAULT_SETTINGS),
       sales: [],
@@ -136,12 +142,9 @@ export class CompanyService {
 
   /** Nhập danh mục từ file Excel; đối tượng tự thêm trước đó mà chưa có trong file vẫn được giữ lại. */
   async importCatalog(id: string, kind: ObjectKind, file: Express.Multer.File) {
-    if (!/\.xlsx$/i.test(Buffer.from(file.originalname, 'latin1').toString('utf8'))) {
-      throw new BadRequestException('Vui lòng dùng file .xlsx (mở file .xls bằng Excel rồi lưu lại dạng .xlsx).');
-    }
-    const imported = await this.parseCatalog(file.buffer, kind);
+    const imported = await this.parseCatalog(await loadUploadedWorkbook(file), kind);
     return this.update(id, (company) => {
-      const key = kind === 'CUSTOMER' ? 'customers' : 'suppliers';
+      const key = kind === 'CUSTOMER' ? 'customers' : kind === 'SUPPLIER' ? 'suppliers' : 'employees';
       const keptNew = company[key].filter(
         (item) => item.isNew && !imported.some((other) => sameCode(other.code, item.code)),
       );
@@ -155,7 +158,7 @@ export class CompanyService {
     return this.update(id, (company) => {
       for (const object of objects) {
         if (!object?.code?.trim() || !object.name?.trim()) continue;
-        const exists = [...company.customers, ...company.suppliers].some((item) => sameCode(item.code, object.code));
+        const exists = [...company.customers, ...company.suppliers, ...company.employees].some((item) => sameCode(item.code, object.code));
         if (exists) continue;
         const entry: CatalogObject = {
           code: object.code.trim(),
@@ -176,25 +179,71 @@ export class CompanyService {
     if (!Array.isArray(rules)) throw new BadRequestException('Danh sách quy tắc không hợp lệ.');
     return this.update(id, (company) => {
       company.rules = rules
-        .filter((rule) => rule?.keyword?.trim())
+        // Từ khóa không bắt buộc (trống = quy tắc mặc định); chỉ bỏ dòng trống hẳn.
+        .filter((rule) => rule && [rule.keyword, rule.debitAccount, rule.creditAccount, rule.objectCode, rule.reason].some((value) => (value || '').trim()) || rule?.objectSource === 'EMPLOYEE' || (rule?.voucherType && rule.voucherType !== 'AUTO'))
         .map((rule) => ({
           id: rule.id || randomUUID(),
-          keyword: rule.keyword.trim(),
+          keyword: (rule.keyword || '').trim(),
           direction: ['IN', 'OUT'].includes(rule.direction) ? rule.direction : 'ANY',
           debitAccount: (rule.debitAccount || '').trim(),
           creditAccount: (rule.creditAccount || '').trim(),
           objectCode: (rule.objectCode || '').trim(),
           reason: (rule.reason || '').trim(),
+          voucherType: (['RECEIPT', 'PAYMENT', 'CASH_RECEIPT', 'CASH_PAYMENT'] as const).find((type) => type === rule.voucherType) || 'AUTO',
+          objectSource: rule.objectSource === 'EMPLOYEE' ? 'EMPLOYEE' : 'FIXED',
         }));
     });
   }
 
+  /** Nhập "Danh sách tài khoản ngân hàng" của công ty (thay toàn bộ danh sách cũ). */
+  async importBankAccounts(id: string, file: Express.Multer.File) {
+    const accounts = this.parseBankAccounts(await loadUploadedWorkbook(file));
+    return this.update(id, (company) => {
+      company.bankAccounts = accounts;
+    });
+  }
+
+  private parseBankAccounts(workbook: ExcelJS.Workbook): BankAccount[] {
+    const sheet = workbook.worksheets[0];
+    if (!sheet) throw new BadRequestException('File không có sheet dữ liệu.');
+    // Kiểm tra "chi nhánh" trước "ngân hàng" vì cột "Tên chi nhánh ngân hàng" cũng chứa chữ "ngân hàng".
+    const patterns: [keyof BankAccount, RegExp][] = [
+      ['accountNumber', /^số tài khoản/i],
+      ['branch', /chi nhánh/i],
+      ['bankName', /^(tên )?ngân hàng/i],
+      ['owner', /^chủ tài khoản/i],
+      ['status', /^trạng thái/i],
+    ];
+    let headerRow = 0;
+    const columns = new Map<keyof BankAccount, number>();
+    for (let rowNumber = 1; rowNumber <= Math.min(sheet.rowCount, 15) && !headerRow; rowNumber += 1) {
+      const found = new Map<keyof BankAccount, number>();
+      sheet.getRow(rowNumber).eachCell((cell, column) => {
+        const match = patterns.find(([, pattern]) => pattern.test(cellText(cell)));
+        if (match && !found.has(match[0])) found.set(match[0], column);
+      });
+      if (found.has('accountNumber') && found.has('bankName')) {
+        headerRow = rowNumber;
+        found.forEach((column, field) => columns.set(field, column));
+      }
+    }
+    if (!headerRow) throw new BadRequestException('Không tìm thấy dòng tiêu đề có cột "Số tài khoản" và "Tên ngân hàng".');
+
+    const accounts: BankAccount[] = [];
+    for (let rowNumber = headerRow + 1; rowNumber <= sheet.rowCount; rowNumber += 1) {
+      const row = sheet.getRow(rowNumber);
+      const read = (field: keyof BankAccount) => (columns.has(field) ? cellText(row.getCell(columns.get(field)!)) : '');
+      const accountNumber = read('accountNumber').replace(/\s+/g, '');
+      if (!accountNumber || TOTAL_ROW.test(accountNumber)) continue;
+      accounts.push({ accountNumber, bankName: read('bankName'), branch: read('branch'), owner: read('owner'), status: read('status') });
+    }
+    if (!accounts.length) throw new BadRequestException('File không có tài khoản ngân hàng nào.');
+    return accounts;
+  }
+
   /** Nhập danh sách chứng từ Bán hàng / Mua hàng (thay toàn bộ danh sách cũ cùng loại). */
   async importLedger(id: string, kind: LedgerKind, file: Express.Multer.File) {
-    if (!/\.xlsx$/i.test(Buffer.from(file.originalname, 'latin1').toString('utf8'))) {
-      throw new BadRequestException('Vui lòng dùng file .xlsx (mở file .xls bằng Excel rồi lưu lại dạng .xlsx).');
-    }
-    const entries = await this.parseLedger(file.buffer);
+    const entries = await this.parseLedger(await loadUploadedWorkbook(file));
     return this.update(id, (company) => {
       if (kind === 'SALES') {
         company.sales = entries;
@@ -262,12 +311,17 @@ export class CompanyService {
       company.settings.sameDayAmountToleranceDays = Number.isFinite(days)
         ? Math.min(Math.max(days, 0), MAX_TOLERANCE_DAYS)
         : DEFAULT_SETTINGS.sameDayAmountToleranceDays;
+      company.settings.dayAmountColumnMode = company.settings.dayAmountColumnMode === 'ALL' ? 'ALL' : 'STRICT';
+      company.settings.excludeKeywords = String(company.settings.excludeKeywords ?? '')
+        .split(/[|\n]/)
+        .map((keyword) => keyword.trim())
+        .filter(Boolean)
+        .join('|')
+        .slice(0, 2000);
     });
   }
 
-  private async parseCatalog(buffer: Buffer, kind: ObjectKind): Promise<CatalogObject[]> {
-    const workbook = new ExcelJS.Workbook();
-    await workbook.xlsx.load(buffer as unknown as ExcelJS.Buffer);
+  private async parseCatalog(workbook: ExcelJS.Workbook, kind: ObjectKind): Promise<CatalogObject[]> {
     const sheet = workbook.worksheets[0];
     if (!sheet) throw new BadRequestException('File không có sheet dữ liệu.');
 
@@ -303,9 +357,7 @@ export class CompanyService {
     return objects;
   }
 
-  private async parseLedger(buffer: Buffer): Promise<LedgerEntry[]> {
-    const workbook = new ExcelJS.Workbook();
-    await workbook.xlsx.load(buffer as unknown as ExcelJS.Buffer);
+  private async parseLedger(workbook: ExcelJS.Workbook): Promise<LedgerEntry[]> {
     const sheet = workbook.worksheets[0];
     if (!sheet) throw new BadRequestException('File không có sheet dữ liệu.');
 
@@ -338,6 +390,7 @@ export class CompanyService {
         voucherNo: columns.has('voucherNo') ? cellText(cell('voucherNo')) : '',
         invoiceNo: columns.has('invoiceNo') ? cellText(cell('invoiceNo')) : '',
         name,
+        ...(columns.has('code') && cellText(cell('code')) ? { code: cellText(cell('code')) } : {}),
         total: cellNumber(cell('total')),
       });
     }
@@ -368,6 +421,8 @@ export class CompanyService {
       company.sales ??= [];
       company.purchases ??= [];
       company.aliases ??= [];
+      company.employees ??= [];
+      company.bankAccounts ??= [];
       company.preferredCodes ??= {};
       return company;
     } catch (error) {

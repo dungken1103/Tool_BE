@@ -13,7 +13,7 @@ import {
 import { FilesInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { memoryStorage } from 'multer';
-import { StatementService } from './statement.service';
+import { StatementService, isExcelFile } from './statement.service';
 import { ExtractionJob } from './statement.types';
 
 const ACCEPTED_MIME_TYPES = new Set([
@@ -21,6 +21,8 @@ const ACCEPTED_MIME_TYPES = new Set([
   'image/png',
   'image/webp',
   'application/pdf',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-excel',
 ]);
 
 const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
@@ -41,7 +43,10 @@ export class StatementController {
       throw new BadRequestException('Vui lòng tải lên ít nhất một tệp.');
     }
 
-    const unsupported = files.find((file) => !ACCEPTED_MIME_TYPES.has(file.mimetype));
+    files.forEach((file) => {
+      file.originalname = Buffer.from(file.originalname, 'latin1').toString('utf8');
+    });
+    const unsupported = files.find((file) => !ACCEPTED_MIME_TYPES.has(file.mimetype) && !isExcelFile(file));
     if (unsupported) {
       throw new BadRequestException(
         `Định dạng tệp không được hỗ trợ: ${unsupported.originalname}`,
@@ -53,17 +58,13 @@ export class StatementController {
       throw new BadRequestException('Tổng dung lượng tải lên không được vượt quá 100 MB.');
     }
 
-    files.forEach((file) => {
-      file.originalname = Buffer.from(file.originalname, 'latin1').toString('utf8');
-    });
-
     try {
       const job = await this.statementService.startExtraction(files, body?.force === 'true');
-      return { jobId: job.id, totalChunks: job.totalChunks, cachedChunks: job.cachedChunks };
+      return { jobId: job.id, totalChunks: job.totalChunks, cachedChunks: job.cachedChunks, excelFiles: job.excelFiles };
     } catch (error) {
       if (error instanceof HttpException) throw error;
       throw new BadRequestException(
-        `Không đọc được tệp PDF: ${error instanceof Error ? error.message : 'lỗi không xác định'}`,
+        `Không đọc được tệp: ${error instanceof Error ? error.message : 'lỗi không xác định'}`,
       );
     }
   }

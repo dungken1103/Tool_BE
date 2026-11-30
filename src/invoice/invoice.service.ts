@@ -6,6 +6,7 @@ import { mapWithConcurrency } from '../common/concurrency';
 import { toNumberOrNull, toStringOrNull } from '../common/values';
 import { GeminiService } from '../gemini/gemini.service';
 import { Invoice } from './invoice.types';
+import JSZip from 'jszip';
 
 const SYSTEM_INSTRUCTION = `Bạn là kế toán viên Việt Nam, đọc hóa đơn GTGT / hóa đơn bán hàng.
 Tài liệu có thể chứa một hoặc nhiều hóa đơn; trả về từng hóa đơn.
@@ -107,7 +108,18 @@ const isoToVnDate = (value: string | null) => {
 export class InvoiceService {
   constructor(private readonly gemini: GeminiService) {}
 
-  async extractInvoices(files: Express.Multer.File[]) {
+  async extractInvoices(uploaded: Express.Multer.File[]) {
+    // Tải từ cổng hóa đơn điện tử (hoadondientu.gdt.gov.vn): mỗi hóa đơn là một .zip (invoice.xml + invoice.html…) → lấy các .xml bên trong.
+    const zipErrors: string[] = [];
+    const files = (await Promise.all(uploaded.map(async (file) => {
+      if (!/\.zip$/i.test(file.originalname)) return [file];
+      try {
+        return await this.xmlFilesInZip(file);
+      } catch (error) {
+        zipErrors.push(`${file.originalname}: ${error instanceof Error ? error.message : 'không mở được tệp .zip'}`);
+        return [];
+      }
+    }))).flat();
     if (!files.every((file) => this.isXml(file))) await this.gemini.assertConfigured();
     const perFile = await mapWithConcurrency(files, this.gemini.concurrency, async (file) => {
       try {
@@ -121,8 +133,20 @@ export class InvoiceService {
     });
     return {
       invoices: perFile.flatMap((item) => item.invoices || []),
-      errors: perFile.flatMap((item) => (item.error ? [item.error] : [])),
+      errors: [...zipErrors, ...perFile.flatMap((item) => (item.error ? [item.error] : []))],
     };
+  }
+
+  /** Các tệp .xml trong một .zip (bỏ thư mục hệ thống của macOS). Tên hiển thị: "tên zip › tên xml" nếu zip có nhiều xml. */
+  private async xmlFilesInZip(file: Express.Multer.File): Promise<Express.Multer.File[]> {
+    const zip = await JSZip.loadAsync(file.buffer);
+    const entries = Object.values(zip.files).filter((entry) => !entry.dir && /\.xml$/i.test(entry.name) && !/(^|\/)__MACOSX\//.test(entry.name));
+    if (!entries.length) throw new Error('không có tệp hóa đơn .xml bên trong.');
+    return Promise.all(entries.map(async (entry) => {
+      const buffer = await entry.async('nodebuffer');
+      const name = entries.length === 1 ? file.originalname.replace(/\.zip$/i, '.xml') : `${file.originalname} › ${entry.name}`;
+      return { ...file, originalname: name, mimetype: 'text/xml', buffer, size: buffer.length };
+    }));
   }
 
   isXml(file: Express.Multer.File) {

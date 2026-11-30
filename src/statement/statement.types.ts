@@ -29,6 +29,8 @@ export interface ExtractedTransaction {
   pageNumber: number;
   sourceFileIndex: number;
   uncertainFields: string[];
+  /** Trùng với giao dịch này (id) ở tệp sao kê khác cùng tài khoản — không xuất phiếu. */
+  duplicateOf?: string;
 }
 
 export interface StatementFileResult {
@@ -57,6 +59,8 @@ export interface ExtractionJob {
   doneChunks: number;
   /** Số lô lấy từ kết quả đã lưu (không gọi AI). */
   cachedChunks: number;
+  /** Số tệp Excel đọc thẳng (không gọi AI). */
+  excelFiles: number;
   result?: ExtractionResult;
   error?: string;
   createdAt: number;

@@ -13,7 +13,7 @@ import {
 } from './export.types';
 import { buildStatementReport } from './statement-report';
 import { writeWithArialDefault } from './workbook-text';
-import { PAYMENT_TEMPLATE, RECEIPT_EXTRA_COLUMNS, RECEIPT_TEMPLATE, TEMPLATE_HEADER_ROW } from './templates';
+import { CASH_PAYMENT_TEMPLATE, CASH_RECEIPT_TEMPLATE, PAYMENT_TEMPLATE, RECEIPT_EXTRA_COLUMNS, RECEIPT_TEMPLATE, TEMPLATE_HEADER_ROW } from './templates';
 
 const TEMPLATE_DIR = path.resolve(__dirname, '..', '..', 'templates');
 const MONEY_FORMAT = '#,##0';
@@ -27,6 +27,14 @@ export class ExportService {
 
   payments(rows: VoucherRow[]) {
     return this.fillTemplate(PAYMENT_TEMPLATE.file, PAYMENT_TEMPLATE.columns, rows);
+  }
+
+  cashReceipts(rows: VoucherRow[]) {
+    return this.fillTemplate(CASH_RECEIPT_TEMPLATE.file, CASH_RECEIPT_TEMPLATE.columns, rows);
+  }
+
+  cashPayments(rows: VoucherRow[]) {
+    return this.fillTemplate(CASH_PAYMENT_TEMPLATE.file, CASH_PAYMENT_TEMPLATE.columns, rows);
   }
 
   /** Điền dữ liệu vào chính file mẫu: giữ dòng 1–8, xóa dòng ví dụ, ghi từ dòng 9 với định dạng của dòng ví dụ. */
@@ -158,6 +166,8 @@ export class ExportService {
     if (body?.statement?.transactions?.length) files.push(['Sao_ke_tai_khoan.xlsx', this.statementReport(body.statement)]);
     if (body?.receipts?.length) files.push(['Phieu_thu_tien_gui.xlsx', this.receipts(body.receipts)]);
     if (body?.payments?.length) files.push(['Phieu_chi_tien_gui.xlsx', this.payments(body.payments)]);
+    if (body?.cashReceipts?.length) files.push(['Phieu_thu_tien_mat.xlsx', this.cashReceipts(body.cashReceipts)]);
+    if (body?.cashPayments?.length) files.push(['Phieu_chi_tien_mat.xlsx', this.cashPayments(body.cashPayments)]);
     if (body?.newObjects?.length) files.push(['Danh_sach_doi_tuong_moi.xlsx', this.newObjects(body.newObjects)]);
     if (!files.length) throw new BadRequestException('Không có dữ liệu để xuất.');
     const zip = new JSZip();

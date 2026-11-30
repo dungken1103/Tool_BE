@@ -28,6 +28,16 @@ export class ExportController {
     sendXlsx(response, await this.exportService.payments(body?.rows), 'Phieu_chi_tien_gui.xlsx');
   }
 
+  @Post('cash-receipts')
+  async cashReceipts(@Body() body: { rows: VoucherRow[] }, @Res() response: Response) {
+    sendXlsx(response, await this.exportService.cashReceipts(body?.rows), 'Phieu_thu_tien_mat.xlsx');
+  }
+
+  @Post('cash-payments')
+  async cashPayments(@Body() body: { rows: VoucherRow[] }, @Res() response: Response) {
+    sendXlsx(response, await this.exportService.cashPayments(body?.rows), 'Phieu_chi_tien_mat.xlsx');
+  }
+
   @Post('new-objects')
   async newObjects(@Body() body: { objects: ObjectRow[] }, @Res() response: Response) {
     sendXlsx(response, await this.exportService.newObjects(body?.objects), 'Danh_sach_doi_tuong_moi.xlsx');

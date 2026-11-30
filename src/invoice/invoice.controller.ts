@@ -9,7 +9,7 @@ import { FilesInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { InvoiceService } from './invoice.service';
 
-const ACCEPTED_EXTENSIONS = /\.(xml|pdf|jpe?g|png|webp)$/i;
+const ACCEPTED_EXTENSIONS = /\.(xml|zip|pdf|jpe?g|png|webp)$/i;
 
 @Controller('invoices')
 export class InvoiceController {

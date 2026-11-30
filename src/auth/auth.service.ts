@@ -2,6 +2,8 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   Injectable,
   Logger,
   NotFoundException,
@@ -20,6 +22,30 @@ const scryptAsync = promisify(scrypt) as (password: string, salt: Buffer, keylen
 
 const SESSION_DAYS = 30;
 const MIN_PASSWORD = 8;
+/** Sai mật khẩu quá số lần trong cửa sổ thời gian → khóa đăng nhập tạm thời (theo email và theo IP). */
+const MAX_FAILS_PER_EMAIL = 5;
+/** Trên NAS, Docker có thể làm mọi máy hiện chung một IP → docker-compose đặt ngưỡng cao hơn. Đọc lúc dùng vì .env nạp sau. */
+const maxFailsPerIp = () => Math.max(Number(process.env.LOGIN_MAX_FAILS_PER_IP) || 20, MAX_FAILS_PER_EMAIL);
+const FAIL_WINDOW_MS = 15 * 60 * 1000;
+const LOCK_MS = 15 * 60 * 1000;
+
+/** Mật khẩu: ≥ 8 ký tự, có cả chữ và số, không trùng email. Trả thông báo lỗi hoặc null. */
+export function passwordProblem(password: string, email = '') {
+  if ((password || '').length < MIN_PASSWORD) return `Mật khẩu cần ít nhất ${MIN_PASSWORD} ký tự.`;
+  if (password.length > 200) return 'Mật khẩu quá dài.';
+  // Chỉ chữ không dấu, số, ký hiệu bàn phím: chữ có dấu gõ bằng bộ gõ tiếng Việt dễ khác nhau giữa các máy → không đăng nhập được.
+  if (/[^\x20-\x7E]/.test(password)) return 'Mật khẩu không dùng chữ có dấu tiếng Việt (tắt bộ gõ Unikey/EVKey khi nhập).';
+  if (!/[A-Za-z]/.test(password) || !/\d/.test(password)) return 'Mật khẩu cần có cả chữ và số.';
+  const local = email.split('@')[0]?.toLowerCase();
+  if (local && password.toLowerCase().includes(local) && local.length >= 4) return 'Mật khẩu không được chứa tên email.';
+  return null;
+}
+
+interface FailRecord {
+  count: number;
+  firstAt: number;
+  lockedUntil: number;
+}
 
 interface UserRow {
   id: number;
@@ -148,12 +174,13 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
   async register(emailInput: string, password: string, nameInput: string) {
     const email = normalizeEmail(emailInput);
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new BadRequestException('Email không hợp lệ.');
-    if ((password || '').length < MIN_PASSWORD) throw new BadRequestException(`Mật khẩu cần ít nhất ${MIN_PASSWORD} ký tự.`);
+    const problem = passwordProblem(password, email);
+    if (problem) throw new BadRequestException(problem);
     const existing = await this.pool.query<UserRow>('SELECT * FROM users WHERE email = $1', [email]);
     if (existing.rows[0]) {
       throw new ConflictException(
         existing.rows[0].google_id && !existing.rows[0].password_hash
-          ? 'Email này đã đăng ký bằng Google — hãy bấm "Đăng nhập bằng Google".'
+          ? 'Email này đã có tài khoản nhưng chưa có mật khẩu (trước đây đăng nhập bằng Google) — nhờ quản trị viên đặt mật khẩu.'
           : 'Email này đã được đăng ký.',
       );
     }
@@ -165,33 +192,102 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     return toView(rows[0]);
   }
 
-  async login(emailInput: string, password: string) {
-    const { rows } = await this.pool.query<UserRow>('SELECT * FROM users WHERE email = $1', [normalizeEmail(emailInput)]);
+  /** Lần đăng nhập sai gần đây theo email / IP (trong bộ nhớ; khởi động lại máy chủ thì đếm lại). */
+  private readonly failures = new Map<string, FailRecord>();
+
+  private assertNotLocked(key: string) {
+    const record = this.failures.get(key);
+    if (record && record.lockedUntil > Date.now()) {
+      const minutes = Math.ceil((record.lockedUntil - Date.now()) / 60000);
+      throw new HttpException(`Đăng nhập sai quá nhiều lần. Thử lại sau ${minutes} phút.`, HttpStatus.TOO_MANY_REQUESTS);
+    }
+  }
+
+  private recordFailure(key: string, limit: number) {
+    const now = Date.now();
+    const record = this.failures.get(key);
+    const fresh = !record || now - record.firstAt > FAIL_WINDOW_MS;
+    const next: FailRecord = fresh ? { count: 1, firstAt: now, lockedUntil: 0 } : { ...record!, count: record!.count + 1 };
+    if (next.count >= limit) next.lockedUntil = now + LOCK_MS;
+    this.failures.set(key, next);
+    // Dọn bản ghi cũ để bộ nhớ không phình.
+    if (this.failures.size > 5000) {
+      for (const [entry, value] of this.failures) if (now - value.firstAt > FAIL_WINDOW_MS && value.lockedUntil < now) this.failures.delete(entry);
+    }
+  }
+
+  async login(emailInput: string, password: string, ip = '') {
+    const email = normalizeEmail(emailInput);
+    const emailKey = `email:${email}`;
+    const ipKey = `ip:${ip}`;
+    this.assertNotLocked(emailKey);
+    if (ip) this.assertNotLocked(ipKey);
+    const { rows } = await this.pool.query<UserRow>('SELECT * FROM users WHERE email = $1', [email]);
     const user = rows[0];
     if (!user || !(await verifyPassword(password || '', user.password_hash))) {
+      this.recordFailure(emailKey, MAX_FAILS_PER_EMAIL);
+      if (ip) this.recordFailure(ipKey, maxFailsPerIp());
       throw new UnauthorizedException('Email hoặc mật khẩu không đúng.');
     }
+    this.failures.delete(emailKey);
     return this.checkCanLogin(user);
   }
 
-  /** Đăng nhập Google: tìm theo Google ID, rồi theo email đã xác minh (liên kết vào tài khoản cũ), không có thì tạo mới. */
-  async loginWithGoogle(profile: { sub: string; email: string; name: string }) {
-    const email = normalizeEmail(profile.email);
-    let { rows } = await this.pool.query<UserRow>('SELECT * FROM users WHERE google_id = $1', [profile.sub]);
-    if (!rows[0]) {
-      ({ rows } = await this.pool.query<UserRow>(
-        'UPDATE users SET google_id = $1 WHERE email = $2 AND google_id IS NULL RETURNING *',
-        [profile.sub, email],
-      ));
+  /** Tự đổi mật khẩu (cần mật khẩu hiện tại nếu đã có); đăng xuất các thiết bị khác, giữ phiên đang dùng. */
+  async changePassword(userId: number, currentPassword: string, newPassword: string, keepToken?: string) {
+    const { rows } = await this.pool.query<UserRow>('SELECT * FROM users WHERE id = $1', [userId]);
+    const user = rows[0];
+    if (!user) throw new NotFoundException('Không tìm thấy người dùng.');
+    this.assertNotEnvAdmin(user.email);
+    if (user.password_hash && !(await verifyPassword(currentPassword || '', user.password_hash))) {
+      throw new BadRequestException('Mật khẩu hiện tại không đúng.');
     }
-    if (!rows[0]) {
-      const { role, status } = await this.firstUserDefaults();
-      ({ rows } = await this.pool.query<UserRow>(
-        'INSERT INTO users (email, name, google_id, role, status) VALUES ($1, $2, $3, $4, $5) RETURNING *',
-        [email, profile.name || email.split('@')[0], profile.sub, role, status],
-      ));
-    }
-    return this.checkCanLogin(rows[0]);
+    const problem = passwordProblem(newPassword, user.email);
+    if (problem) throw new BadRequestException(problem);
+    await this.pool.query('UPDATE users SET password_hash = $1 WHERE id = $2', [await hashPassword(newPassword), userId]);
+    await this.logoutAll(userId, keepToken);
+    return { ok: true };
+  }
+
+  /** Đăng xuất mọi phiên của một người (trừ phiên đang dùng nếu truyền vào). */
+  async logoutAll(userId: number, exceptToken?: string) {
+    await this.pool.query('DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2', [userId, exceptToken ? hashToken(exceptToken) : '']);
+  }
+
+  /** Admin tạo tài khoản dùng được ngay (không cần duyệt). */
+  async createUser(emailInput: string, nameInput: string, password: string, role: UserRole) {
+    const email = normalizeEmail(emailInput);
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new BadRequestException('Email không hợp lệ.');
+    const problem = passwordProblem(password, email);
+    if (problem) throw new BadRequestException(problem);
+    const existing = await this.pool.query('SELECT 1 FROM users WHERE email = $1', [email]);
+    if (existing.rowCount) throw new ConflictException('Email này đã có tài khoản.');
+    await this.pool.query(
+      `INSERT INTO users (email, name, password_hash, role, status) VALUES ($1, $2, $3, $4, 'ACTIVE')`,
+      [email, (nameInput || '').trim() || email.split('@')[0], await hashPassword(password), role === 'ADMIN' ? 'ADMIN' : 'USER'],
+    );
+    return this.listUsers();
+  }
+
+  /** Admin đặt lại mật khẩu cho người khác → người đó bị đăng xuất mọi thiết bị. */
+  async resetPassword(actorId: number, id: number, newPassword: string) {
+    if (id === actorId) throw new BadRequestException('Đổi mật khẩu của chính mình ở mục "Tài khoản của tôi".');
+    const { rows } = await this.pool.query<UserRow>('SELECT * FROM users WHERE id = $1', [id]);
+    const user = rows[0];
+    if (!user) throw new NotFoundException('Không tìm thấy người dùng.');
+    this.assertNotEnvAdmin(user.email);
+    const problem = passwordProblem(newPassword, user.email);
+    if (problem) throw new BadRequestException(problem);
+    await this.pool.query('UPDATE users SET password_hash = $1 WHERE id = $2', [await hashPassword(newPassword), id]);
+    await this.logoutAll(id);
+    return this.listUsers();
+  }
+
+  /** Admin buộc một người đăng xuất mọi thiết bị. */
+  async forceLogout(actorId: number, id: number) {
+    if (id === actorId) throw new BadRequestException('Dùng nút "Đăng xuất tất cả thiết bị" cho tài khoản của mình.');
+    await this.logoutAll(id);
+    return this.listUsers();
   }
 
   /** Tài khoản bị khóa không đăng nhập được; tài khoản chờ duyệt vẫn đăng nhập để thấy thông báo chờ duyệt. */
@@ -225,14 +321,22 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
   }
 
   async listUsers() {
-    const { rows } = await this.pool.query<UserRow>(
-      `SELECT * FROM users ORDER BY CASE status WHEN 'PENDING' THEN 0 WHEN 'ACTIVE' THEN 1 ELSE 2 END, created_at`,
+    const { rows } = await this.pool.query<UserRow & { active_sessions: string }>(
+      `SELECT u.*, (SELECT count(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at > now()) AS active_sessions
+       FROM users u ORDER BY CASE status WHEN 'PENDING' THEN 0 WHEN 'ACTIVE' THEN 1 ELSE 2 END, created_at`,
     );
-    return rows.map(toView);
+    return rows.map((row) => ({ ...toView(row), activeSessions: Number(row.active_sessions), isEnvAdmin: !!this.adminEmail && row.email === this.adminEmail }));
   }
 
-  /** Admin duyệt / khóa / đổi quyền. Không cho tự hạ quyền hay tự khóa, và luôn còn ít nhất một admin hoạt động. */
-  async updateUser(actorId: number, id: number, patch: { role?: UserRole; status?: UserStatus }) {
+  /** Admin duyệt / khóa / đổi quyền / đổi tên. Không cho tự hạ quyền hay tự khóa. */
+  async updateUser(actorId: number, id: number, patch: { role?: UserRole; status?: UserStatus; name?: string }) {
+    if (patch.name !== undefined && patch.role === undefined && patch.status === undefined) {
+      const name = patch.name.trim().slice(0, 100);
+      if (!name) throw new BadRequestException('Tên không được để trống.');
+      const result = await this.pool.query('UPDATE users SET name = $1 WHERE id = $2', [name, id]);
+      if (!result.rowCount) throw new NotFoundException('Không tìm thấy người dùng.');
+      return this.listUsers();
+    }
     const { rows } = await this.pool.query<UserRow>('SELECT * FROM users WHERE id = $1', [id]);
     const user = rows[0];
     if (!user) throw new NotFoundException('Không tìm thấy người dùng.');

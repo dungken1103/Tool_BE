@@ -1,8 +1,11 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Part, Schema, Type } from '@google/genai';
 import { randomUUID } from 'crypto';
 import { mapWithConcurrency } from '../common/concurrency';
+import { loadUploadedWorkbook } from '../common/excel-file';
+import { parseStatementWorkbook } from './excel-statement';
+import { mergeStatements } from './merge';
 import { splitPdf } from '../common/pdf';
 import { parseVnDate, toNumberOrNull, toStringOrNull } from '../common/values';
 import { GeminiService } from '../gemini/gemini.service';
@@ -135,6 +138,14 @@ interface WorkItem {
   data: Buffer;
 }
 
+const EXCEL_MIME_TYPES = new Set([
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-excel',
+]);
+
+/** Tệp Excel (theo loại tệp hoặc đuôi — trình duyệt có thể gửi .xls dạng application/octet-stream). */
+export const isExcelFile = (file: Express.Multer.File) => EXCEL_MIME_TYPES.has(file.mimetype) || /\.xlsx?$/i.test(file.originalname);
+
 @Injectable()
 export class StatementService {
   private readonly jobs = new Map<string, ExtractionJob>();
@@ -156,10 +167,24 @@ export class StatementService {
     this.cleanupJobs();
     const workItems: WorkItem[] = [];
     const fileResults: StatementFileResult[] = [];
+    // Sao kê Excel đọc thẳng (không AI): kết quả coi như đã có sẵn.
+    const direct = new Map<WorkItem, ChunkResponse>();
 
     for (const [fileIndex, file] of files.entries()) {
       const hash = fileHash(file.buffer);
-      if (file.mimetype === 'application/pdf') {
+      if (isExcelFile(file)) {
+        const parsed = parseStatementWorkbook(await loadUploadedWorkbook(file));
+        if (!parsed) {
+          throw new BadRequestException(
+            `Không nhận ra bảng giao dịch trong tệp Excel "${file.originalname}": cần dòng tiêu đề có cột Ngày, Diễn giải và Ghi nợ / Ghi có (hoặc Số tiền).`,
+          );
+        }
+        const item: WorkItem = { fileIndex, fileHash: hash, startPage: 1, endPage: 1, mimeType: file.mimetype, data: file.buffer };
+        workItems.push(item);
+        direct.set(item, parsed as ChunkResponse);
+        fileResults.push(this.emptyFileResult(fileIndex, file.originalname, 1, hash));
+        await this.store.saveFile(hash, file.originalname, file.mimetype, 1, file.buffer);
+      } else if (file.mimetype === 'application/pdf') {
         const { pageCount, chunks } = await splitPdf(file.buffer, this.pagesPerChunk);
         chunks.forEach((chunk) =>
           workItems.push({ fileIndex, fileHash: hash, ...chunk, mimeType: 'application/pdf' }),
@@ -174,9 +199,10 @@ export class StatementService {
     }
 
     // Chỉ cần key Gemini khi còn lô chưa có kết quả đã lưu.
-    const cached = new Map<WorkItem, ChunkResponse>();
+    const cached = new Map<WorkItem, ChunkResponse>(direct);
     if (!force) {
       for (const item of workItems) {
+        if (cached.has(item)) continue;
         const response = await this.store.getChunk<ChunkResponse>(item.fileHash, item.startPage, item.endPage);
         if (response) cached.set(item, response);
       }
@@ -188,7 +214,8 @@ export class StatementService {
       status: 'RUNNING',
       totalChunks: workItems.length,
       doneChunks: 0,
-      cachedChunks: cached.size,
+      cachedChunks: cached.size - direct.size,
+      excelFiles: direct.size,
       createdAt: Date.now(),
       // Chờ vài giây trước khi gửi AI để người dùng kịp hủy nếu tải nhầm tệp (không cần chờ khi mọi phần đã có kết quả lưu).
       startAt: Date.now() + (cached.size < workItems.length ? this.startDelayMs : 0),
@@ -300,22 +327,8 @@ export class StatementService {
       }
     }
 
-    const warnings: string[] = [];
-    const sortable = fileResults.every((file) => parseVnDate(file.header.periodFrom));
-    if (fileResults.length > 1 && !sortable) {
-      warnings.push('Không đọc được kỳ sao kê của tất cả các tệp; giữ nguyên thứ tự tải lên.');
-    }
-    const ordered = sortable
-      ? [...fileResults].sort(
-          (a, b) => parseVnDate(a.header.periodFrom)!.getTime() - parseVnDate(b.header.periodFrom)!.getTime(),
-        )
-      : fileResults;
-
-    job.result = {
-      files: ordered,
-      transactions: ordered.flatMap((file) => transactionsByFile[file.index]),
-      warnings,
-    };
+    // Gộp các tệp cùng tài khoản, sắp theo ngày; đánh dấu giao dịch trùng giữa các tệp; cảnh báo thiếu / chồng kỳ.
+    job.result = mergeStatements(fileResults, transactionsByFile);
     job.status = 'DONE';
   }
 

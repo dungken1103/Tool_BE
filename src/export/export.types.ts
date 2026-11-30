@@ -51,5 +51,7 @@ export interface ExportBundle {
   statement?: StatementReport;
   receipts?: VoucherRow[];
   payments?: VoucherRow[];
+  cashReceipts?: VoucherRow[];
+  cashPayments?: VoucherRow[];
   newObjects?: ObjectRow[];
 }

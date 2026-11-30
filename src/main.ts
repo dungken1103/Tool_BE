@@ -1,14 +1,51 @@
 import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
+import type { NextFunction, Request, Response } from 'express';
 import { AppModule } from './app.module';
+import * as path from 'path';
+import { allHttps, frontendOrigins, isSameOrigin } from './common/origins';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     bodyParser: true,
   });
+  // Có thể nhiều địa chỉ (localhost + dev tunnel…), cách nhau bằng dấu phẩy.
+  const origins = frontendOrigins(process.env.FRONTEND_ORIGIN);
+  // Chạy trên NAS / máy chủ: backend phục vụ luôn giao diện đã build, web và API chung một địa chỉ.
+  const webDist = process.env.WEB_DIST ? path.resolve(process.env.WEB_DIST) : '';
+  // Chạy sau proxy (nginx…) thì bật để lấy đúng IP người dùng cho chặn đăng nhập sai / nhật ký.
+  if (process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY === 'true' ? 1 : process.env.TRUST_PROXY);
+  // Không lộ tên / phiên bản máy chủ.
+  app.disable('x-powered-by');
+
+  app.use((request: Request, response: Response, next: NextFunction) => {
+    // Header bảo mật cơ bản (thay cho helmet): không cho nhúng trang vào iframe, không đoán kiểu tệp, không gửi đường dẫn ra ngoài.
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.setHeader('X-Frame-Options', 'DENY');
+    response.setHeader('Referrer-Policy', 'no-referrer');
+    response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    response.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (allHttps(origins)) response.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    // API trả dữ liệu riêng tư: trình duyệt / proxy không lưu lại.
+    if (request.path.startsWith('/api/') && !request.path.startsWith('/api/statement/files/')) response.setHeader('Cache-Control', 'no-store');
+
+    // Chống CSRF: thao tác thay đổi dữ liệu gửi từ trình duyệt phải đến từ đúng trang web của công cụ.
+    const method = request.method.toUpperCase();
+    const origin = request.headers.origin;
+    // Web và API chung địa chỉ thì trang của chính máy chủ luôn hợp lệ → đổi IP / tên NAS không phải sửa FRONTEND_ORIGIN.
+    const allowed = !origin || origins.includes(origin) || (!!webDist && isSameOrigin(origin, request.headers.host));
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !allowed) {
+      response.status(403).json({ statusCode: 403, message: 'Yêu cầu không đến từ trang web của công cụ.' });
+      return;
+    }
+    next();
+  });
+
+  if (webDist) app.useStaticAssets(webDist);
+
   app.enableCors({
-    origin: process.env.FRONTEND_ORIGIN || 'http://localhost:5173',
+    origin: origins,
     // Cookie phiên đăng nhập (httpOnly) gửi kèm từ frontend.
     credentials: true,
   });

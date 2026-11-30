@@ -35,7 +35,10 @@ const MAX_ISSUES = 500;
 
 const summary = (row: SessionRow) => {
   const data = row.data || {};
-  const files = Array.isArray(data.statements) ? (data.statements as { name?: string }[]) : [];
+  const files = Array.isArray(data.statements)
+    ? (data.statements as { name?: string; header?: { accountNumber?: string | null } }[])
+    : [];
+  const distinct = (values: (string | null | undefined)[]) => [...new Set(values.map((value) => (value || '').trim()).filter(Boolean))];
   const issues = Array.isArray(row.issues) ? row.issues : [];
   return {
     id: row.id,
@@ -46,6 +49,8 @@ const summary = (row: SessionRow) => {
     errorCount: issues.filter((issue) => issue.level === 'error').length,
     warningCount: issues.filter((issue) => issue.level !== 'error').length,
     fileNames: files.map((file) => file.name || ''),
+    // Đọc từ phần đầu sao kê, để hiển thị tên phiên kèm số tài khoản (kể cả phiên lưu trước đây).
+    accountNumbers: distinct(files.map((file) => file.header?.accountNumber)),
     transactionCount: Array.isArray(data.transactions) ? data.transactions.length : 0,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),

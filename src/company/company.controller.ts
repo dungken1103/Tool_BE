@@ -7,17 +7,41 @@ import {
   Patch,
   Post,
   Put,
+  Res,
   UploadedFile,
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { Response } from 'express';
 import { memoryStorage } from 'multer';
+import { loadUploadedWorkbook } from '../common/excel-file';
+import { buildRulesWorkbook, parseRulesWorkbook } from './rules-excel';
 import { CompanyService } from './company.service';
 import { AccountingRule, CatalogObject, CompanySettings, NameAlias } from './company.types';
 
 @Controller('companies')
 export class CompanyController {
   constructor(private readonly companyService: CompanyService) {}
+
+  /** Đọc file quy tắc (.xlsx / .xls) → danh sách quy tắc để người dùng xem lại rồi mới lưu. */
+  @Post('rules/import')
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } }))
+  async importRules(@UploadedFile() file: Express.Multer.File) {
+    if (!file) throw new BadRequestException('Vui lòng chọn file quy tắc.');
+    return { rules: parseRulesWorkbook(await loadUploadedWorkbook(file)) };
+  }
+
+  /** Xuất quy tắc ra Excel (danh sách trống → file mẫu có một dòng ví dụ). */
+  @Post('rules/export')
+  async exportRules(@Body() body: { rules: AccountingRule[] }, @Res() response: Response) {
+    const buffer = await buildRulesWorkbook(Array.isArray(body?.rules) ? body.rules : []);
+    response.set({
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': 'attachment; filename="Quy_tac_hach_toan.xlsx"',
+      'Content-Length': buffer.length,
+    });
+    response.end(buffer);
+  }
 
   @Get()
   list() {
@@ -47,8 +71,16 @@ export class CompanyController {
     @UploadedFile() file: Express.Multer.File,
   ) {
     if (!file) throw new BadRequestException('Vui lòng chọn file danh mục.');
-    if (kind !== 'customers' && kind !== 'suppliers') throw new BadRequestException('Loại danh mục không hợp lệ.');
-    return this.companyService.importCatalog(id, kind === 'customers' ? 'CUSTOMER' : 'SUPPLIER', file);
+    const kinds = { customers: 'CUSTOMER', suppliers: 'SUPPLIER', employees: 'EMPLOYEE' } as const;
+    if (!(kind in kinds)) throw new BadRequestException('Loại danh mục không hợp lệ.');
+    return this.companyService.importCatalog(id, kinds[kind as keyof typeof kinds], file);
+  }
+
+  @Post(':id/bank-accounts')
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
+  importBankAccounts(@Param('id') id: string, @UploadedFile() file: Express.Multer.File) {
+    if (!file) throw new BadRequestException('Vui lòng chọn file danh sách tài khoản ngân hàng.');
+    return this.companyService.importBankAccounts(id, file);
   }
 
   @Post(':id/ledger/:kind')
