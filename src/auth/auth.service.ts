@@ -16,7 +16,7 @@ import { createHash, randomBytes, scrypt, timingSafeEqual } from 'crypto';
 import { Pool } from 'pg';
 import { promisify } from 'util';
 import { databaseUrl } from '../database/database-url';
-import { UserRole, UserStatus, UserView } from './auth.types';
+import { USER_ROLES, UserRole, UserStatus, UserView, isStaff } from './auth.types';
 
 const scryptAsync = promisify(scrypt) as (password: string, salt: Buffer, keylen: number) => Promise<Buffer>;
 
@@ -121,6 +121,11 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
           user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
           created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
           expires_at TIMESTAMPTZ NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS company_access (
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          company_id TEXT NOT NULL,
+          PRIMARY KEY (user_id, company_id)
         );
         DELETE FROM sessions WHERE expires_at < now();
       `);
@@ -264,7 +269,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     if (existing.rowCount) throw new ConflictException('Email này đã có tài khoản.');
     await this.pool.query(
       `INSERT INTO users (email, name, password_hash, role, status) VALUES ($1, $2, $3, $4, 'ACTIVE')`,
-      [email, (nameInput || '').trim() || email.split('@')[0], await hashPassword(password), role === 'ADMIN' ? 'ADMIN' : 'USER'],
+      [email, (nameInput || '').trim() || email.split('@')[0], await hashPassword(password), USER_ROLES.includes(role) ? role : 'USER'],
     );
     return this.listUsers();
   }
@@ -365,5 +370,40 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     const result = await this.pool.query('DELETE FROM users WHERE id = $1', [id]);
     if (!result.rowCount) throw new NotFoundException('Không tìm thấy người dùng.');
     return this.listUsers();
+  }
+
+  /** Công ty tài khoản được phân; null = thấy tất cả (admin, quản lý). */
+  async companyIdsFor(user: UserView): Promise<Set<string> | null> {
+    if (isStaff(user)) return null;
+    const { rows } = await this.pool.query<{ company_id: string }>('SELECT company_id FROM company_access WHERE user_id = $1', [user.id]);
+    return new Set(rows.map((row) => row.company_id));
+  }
+
+  async listCompanyAccess() {
+    const { rows } = await this.pool.query<UserRow & { company_ids: string[] | null }>(
+      `SELECT u.*, (SELECT array_agg(a.company_id) FROM company_access a WHERE a.user_id = u.id) AS company_ids
+       FROM users u ORDER BY CASE role WHEN 'ADMIN' THEN 0 WHEN 'MANAGER' THEN 1 ELSE 2 END, name`,
+    );
+    return rows.map((row) => ({ ...toView(row), companyIds: row.company_ids || [] }));
+  }
+
+  /** Thay toàn bộ danh sách công ty được phân cho một tài khoản. */
+  async setCompanyAccess(userId: number, companyIds: string[]) {
+    const { rows } = await this.pool.query<UserRow>('SELECT * FROM users WHERE id = $1', [userId]);
+    if (!rows[0]) throw new NotFoundException('Không tìm thấy người dùng.');
+    const ids = [...new Set((companyIds || []).filter((id) => /^[w-]+$/.test(id)))];
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('DELETE FROM company_access WHERE user_id = $1', [userId]);
+      if (ids.length) await client.query('INSERT INTO company_access (user_id, company_id) SELECT $1, unnest($2::text[])', [userId, ids]);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+    return this.listCompanyAccess();
   }
 }

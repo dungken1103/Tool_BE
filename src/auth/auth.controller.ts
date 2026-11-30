@@ -1,8 +1,8 @@
-import { Body, Controller, Delete, Get, Param, ParseIntPipe, Patch, Post, Req, Res } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, ParseIntPipe, Patch, Post, Put, Req, Res } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { IsEmail, IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsEmail, IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
 import type { CookieOptions, Response } from 'express';
-import { AdminOnly, AllowPending, CurrentUser, Public, readCookie } from './auth.guard';
+import { AdminOnly, AllowPending, CurrentUser, Public, StaffOnly, readCookie } from './auth.guard';
 import { AuthService } from './auth.service';
 import { AuthRequest, SESSION_COOKIE, UserRole, UserStatus, UserView } from './auth.types';
 import { allHttps, frontendOrigins } from '../common/origins';
@@ -31,7 +31,7 @@ class LoginDto {
 
 class UpdateUserDto {
   @IsOptional()
-  @IsIn(['ADMIN', 'USER'])
+  @IsIn(['ADMIN', 'MANAGER', 'USER'])
   role?: UserRole;
 
   @IsOptional()
@@ -58,7 +58,7 @@ class CreateUserDto {
   name?: string;
 
   @IsOptional()
-  @IsIn(['ADMIN', 'USER'])
+  @IsIn(['ADMIN', 'MANAGER', 'USER'])
   role?: UserRole;
 }
 
@@ -71,6 +71,14 @@ class ChangePasswordDto {
   @IsString()
   @MaxLength(200)
   newPassword!: string;
+}
+
+class CompanyAccessDto {
+  @IsArray()
+  @ArrayMaxSize(5000)
+  @IsString({ each: true })
+  @MaxLength(100, { each: true })
+  companyIds!: string[];
 }
 
 class ResetPasswordDto {
@@ -179,5 +187,18 @@ export class AuthController {
   @Delete('users/:id')
   removeUser(@CurrentUser() actor: UserView, @Param('id', ParseIntPipe) id: number) {
     return this.auth.removeUser(actor.id, id);
+  }
+
+  /** Phân quyền công ty: danh sách tài khoản kèm các công ty được phân (admin và quản lý xem / sửa). */
+  @StaffOnly()
+  @Get('access')
+  access() {
+    return this.auth.listCompanyAccess();
+  }
+
+  @StaffOnly()
+  @Put('access/:id')
+  setAccess(@Param('id', ParseIntPipe) id: number, @Body() body: CompanyAccessDto) {
+    return this.auth.setCompanyAccess(id, body.companyIds);
   }
 }

@@ -56,6 +56,9 @@ export interface PortalLine {
   specialType?: string;
   /** Thông tin khác của dòng (TTKhac) mà nhà cung cấp hóa đơn ghi thêm. */
   note?: string;
+  /** Số lô / hạn sử dụng (thuốc, thực phẩm…). */
+  lotNo?: string;
+  expiry?: string;
 }
 
 /** Thông tin thêm đọc từ XML hóa đơn theo chuẩn TT78 (cổng không trả trong danh sách). */
@@ -107,6 +110,19 @@ export interface PortalInvoiceExtra {
   relatedInvoice?: string;
   /** Các thông tin khác (TTKhac) còn lại của hóa đơn. */
   otherInfo?: string;
+  /** Trang tra cứu hóa đơn của nhà cung cấp giải pháp (ghi trong XML, không có thì theo MST nhà cung cấp). */
+  lookupUrl?: string;
+  creator?: string;
+  deliveryAddress?: string;
+  vehicleNo?: string;
+  buyerCitizenId?: string;
+  buyerPassport?: string;
+  billCode?: string;
+  /** Ghi chú trên XML hóa đơn (GChu / "Ghi chú"). */
+  xmlNote?: string;
+  /** Hóa đơn liên quan: "Mẫu/Ký hiệu/Số ngày …" và ghi chú lý do thay thế / điều chỉnh. */
+  relatedRef?: string;
+  relatedNote?: string;
 }
 
 export interface PortalInvoice {
@@ -187,8 +203,15 @@ const portalDate = (value: unknown): string => {
 /** Thông tin khác mang tính kỹ thuật của phần mềm hóa đơn — không đưa vào bảng kê. */
 const TECHNICAL_INFO = /(DecimalDigits|ID$|Id$|TemplateID|MainCurrency|IsTaxReduction|StockTotal|OC$|InWordsByENG|^Total|^Seller|CompanyBankName|AccountObject|SortOrder|RowType|MainConvertRate|MainQuantity|MainUnit|^Amount|^UnitPrice|^VATAmount|DiscountAmount|InventoryItemCategory|^ListStockName$|^NKy$|bằng số)/i;
 /** Thẻ đã biết của dòng hàng hóa (HHDVu). */
-const LINE_TAGS = new Set(['TChat', 'STT', 'MHHDVu', 'THHDVu', 'DVTinh', 'SLuong', 'DGia', 'TLCKhau', 'STCKhau', 'ThTien', 'TSuat', 'TThue', 'TTKhac',
+const LINE_TAGS = new Set(['SLo', 'HSDung', 'HanSD', 'TChat', 'STT', 'MHHDVu', 'THHDVu', 'DVTinh', 'SLuong', 'DGia', 'TLCKhau', 'STCKhau', 'ThTien', 'TSuat', 'TThue', 'TTKhac',
   'LHHDTrung', 'LHHDTTrung', 'LHHDDTrung', 'LHHDThu', 'LHHDDThu']);
+/** Trang tra cứu theo MST tổ chức cung cấp giải pháp hóa đơn (MSTTCGP) khi XML không ghi đường dẫn. */
+const PROVIDER_LOOKUP: Record<string, string> = {
+  '0101243150': 'https://www.meinvoice.vn/tra-cuu/', // MISA meInvoice
+  '0106026495': 'https://tracuuhoadon.minvoice.vn/', // M-Invoice
+  '0100686209': 'https://tracuuhoadon.mobifoneinvoice.vn/', // MobiFone
+  '0100109106': 'https://vinvoice.viettel.vn/utilities/invoice-search', // Viettel
+};
 const LINE_NATURE: Record<string, string> = { '1': 'Hàng hóa, dịch vụ', '2': 'Khuyến mại', '3': 'Chiết khấu thương mại', '4': 'Ghi chú, diễn giải' };
 const xmlParser = new XMLParser({ ignoreAttributes: true, parseTagValue: false, removeNSPrefix: true, trimValues: true });
 const asArray = <T>(value: T | T[] | undefined | null): T[] => (value === undefined || value === null || value === '' ? [] : Array.isArray(value) ? value : [value]);
@@ -395,6 +418,21 @@ export class TaxPortalService {
           }
         } catch (error) {
           job.errors.push(`${name}: ${error instanceof Error ? error.message : 'không đọc được file Excel.'}`);
+        }
+        return;
+      }
+      if (/\.json$/i.test(name) && depth === 0) {
+        // Danh sách hóa đơn do tiện ích đồng bộ gửi thẳng từ web → làm danh sách gốc (như file Excel danh sách),
+        // các file XML gửi kèm được ghép vào theo người bán + ký hiệu + số.
+        try {
+          const data = JSON.parse(buffer.toString('utf8')) as { source?: string; items?: { kind?: string; row?: Record<string, unknown> }[] };
+          if (data.source !== 'so-sach-extension' || !Array.isArray(data.items)) throw new Error('sai dạng');
+          for (const item of data.items) {
+            if (!item?.row || (item.kind !== 'purchase' && item.kind !== 'sold')) continue;
+            listed.push({ invoice: this.fromList(item.kind, item.row), forced: forced || item.kind });
+          }
+        } catch {
+          job.errors.push(`${name}: danh sách hóa đơn đồng bộ bị hỏng.`);
         }
         return;
       }
@@ -639,6 +677,8 @@ export class TaxPortalService {
       // Gọi get trước để đánh dấu đã dùng (không lặp lại trong "thông tin khác").
       const infoVat = info.get('VATAmount', 'tthue', 'Tiền thuế dòng (Tiền thuế GTGT)', 'Tiền thuế GTGT', 'TienThue');
       const infoTotal = info.get('tgtien', 'Thành tiền thanh toán của hàng hóa', 'Thành tiền sau thuế', 'TotalAmountWithVAT');
+      const lotNo = str(row.SLo) || info.get('Số lô', 'SoLo', 'LotNo', 'Lô');
+      const expiry = str(row.HSDung ?? row.HanSD) || info.get('Hạn sử dụng', 'HanSuDung', 'HSD', 'ExpiryDate');
       const specialType = str(row.LHHDTrung ?? row.LHHDTTrung ?? row.LHHDDTrung ?? row.LHHDThu ?? row.LHHDDThu);
       // Thẻ khác của dòng hàng (chuẩn mới / nhà cung cấp riêng) → không bỏ sót.
       const unknown = Object.entries(row)
@@ -660,6 +700,8 @@ export class TaxPortalService {
         vatAmount: num(row.TThue ?? (infoVat || null)),
         totalWithVat: num(infoTotal || null),
         note: [...unknown, info.rest()].filter(Boolean).join('; '),
+        lotNo,
+        expiry,
       };
     });
 
@@ -688,7 +730,22 @@ export class TaxPortalService {
       paymentMethod: str(tt.HTTToan),
       exchangeRate: num(tt.TGia),
       providerTaxCode: str(tt.MSTTCGP),
-      lookupCode: anyInfo('Mã tra cứu', 'MaTraCuu', 'Mã tra cứu hóa đơn', 'LookupCode', 'SearchKey', 'TransactionID'),
+      lookupCode: anyInfo('Mã tra cứu', 'MaTraCuu', 'Mã tra cứu hóa đơn', 'Mã tra cứu HĐ', 'LookupCode', 'SearchKey', 'TransactionID'),
+      lookupUrl: anyInfo('Link tra cứu', 'Website tra cứu', 'Trang tra cứu', 'Địa chỉ tra cứu', 'URL tra cứu', 'LinkTraCuu', 'LookupUrl', 'SearchUrl', 'PortalLink')
+        || PROVIDER_LOOKUP[str(tt.MSTTCGP).split('-')[0]] || '',
+      creator: anyInfo('Người lập', 'Người lập hóa đơn', 'NguoiLap', 'CreatedBy'),
+      deliveryAddress: anyInfo('Địa chỉ giao hàng', 'Địa chỉ nhận hàng', 'DiaChiGiaoHang', 'DeliveryAddress') || buyerInfo.get('Địa chỉ giao hàng', 'DeliveryAddress'),
+      vehicleNo: str(tt.PTVChuyen ?? nd.PTVChuyen) || anyInfo('Số phương tiện', 'Biển số xe', 'Biển kiểm soát', 'Phương tiện vận chuyển', 'SoPhuongTien', 'VehicleNo'),
+      buyerCitizenId: str(nmua.CCCDan) || buyerInfo.get('Căn cước công dân', 'CCCD'),
+      buyerPassport: str(nmua.SHChieu) || buyerInfo.get('Số hộ chiếu', 'Hộ chiếu'),
+      billCode: anyInfo('Mã bill', 'MaBill', 'BillCode', 'Số bill'),
+      xmlNote: str(tt.GChu ?? nd.GChu ?? dl.GChu) || anyInfo('Ghi chú', 'GhiChu', 'Note'),
+      relatedRef: relatedNo
+        ? [str(related.KHMSHDCLQuan || related.KHMSHDon), str(related.KHHDCLQuan || related.KHHDon), relatedNo].filter(Boolean).join('/')
+          + (relatedDate ? ` ngày ${portalDate(relatedDate.length === 10 ? `${relatedDate}T00:00:00+07:00` : relatedDate)}` : '')
+          + (relation === 1 ? ' (thay thế)' : relation === 2 ? ' (điều chỉnh)' : '')
+        : '',
+      relatedNote: str(related.GChu),
       secretCode: anyInfo('Mã số bí mật', 'MaSoBiMat', 'SecretCode'),
       paymentStatus: anyInfo('Trạng thái thanh toán', 'PaymentStatus'),
       signerName: anyInfo('DVKy', 'Đơn vị ký'),
@@ -752,192 +809,120 @@ export class TaxPortalService {
   // ---------- xuất file ----------
 
   /**
-   * Bảng kê theo đúng mẫu "DANH SÁCH HÓA ĐƠN" của cổng (19 cột, tiêu đề dòng 3–4, đầu bảng dòng 6),
-   * thêm các cột chi tiết hàng hóa bên phải. Hóa đơn nhiều dòng hàng → mỗi dòng hàng 1 dòng Excel:
-   * thông tin nhận diện hóa đơn lặp lại ở mọi dòng (để lọc), STT và các cột TỔNG TIỀN chỉ ghi ở dòng đầu (cộng cột không bị trùng).
+   * File chi tiết hóa đơn theo mẫu "mua_chi_tiet / ban_chi_tiet" (49 cột, đầu bảng dòng 1): mỗi dòng hàng 1 dòng Excel,
+   * thông tin hóa đơn lặp lại ở mọi dòng; tổng chiết khấu / phí / thanh toán, link và mã tra cứu, ghi chú XML chỉ ở dòng đầu.
    */
-  async excel(ownerId: number, id: string): Promise<Buffer> {
+  async excelDetail(ownerId: number, id: string, kind: InvoiceKind): Promise<{ buffer: Buffer; filename: string }> {
     const job = this.job(ownerId, id);
-    const workbook = new ExcelJS.Workbook();
-    const FONT = { name: 'Times New Roman', size: 11 };
-    const BORDER = { left: { style: 'thin' as const }, right: { style: 'thin' as const }, top: { style: 'thin' as const }, bottom: { style: 'thin' as const } };
-    const MONEY = '#,##0;-#,##0;0';
-    const QTY = '#,##0.###;-#,##0.###;0';
+    const toDay = (value: string) => {
+      const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(value || '');
+      return match ? Number(match[3] + match[2] + match[1]) : 0;
+    };
+    const invoices = job.invoices
+      .filter((invoice) => invoice.kind === kind)
+      .sort((a, b) => toDay(a.issueDate) - toDay(b.issueDate) || (Number(a.shdon) || 0) - (Number(b.shdon) || 0));
     const lineVat = (l: PortalLine) => {
       if (l.vatAmount !== null && l.vatAmount !== undefined) return l.vatAmount;
       const rate = /^(\d+(?:[.,]\d+)?)\s*%$/.exec(l.vatRate || '');
       return rate && l.amount !== null ? Math.round((l.amount * Number(rate[1].replace(',', '.'))) / 100) : null;
     };
-    type Group = 'list' | 'lines' | 'totals' | 'header' | 'other';
-    type Col = { header: string; width: number; group: Group; fmt?: string; align?: 'left' | 'center' | 'right'; first?: boolean; value: (i: PortalInvoice, l?: PortalLine) => unknown };
-    const GROUPS: Record<Group, { title: string; color: string }> = {
-      list: { title: 'DANH SÁCH HÓA ĐƠN (theo cổng)', color: 'FFFFCC00' },
-      lines: { title: 'CHI TIẾT HÀNG HÓA, DỊCH VỤ (như bảng trên hóa đơn)', color: 'FFC6EFCE' },
-      totals: { title: 'TỔNG HỢP THUẾ SUẤT VÀ TỔNG TIỀN (như cuối hóa đơn)', color: 'FFDDEBF7' },
-      header: { title: 'THÔNG TIN ĐẦU HÓA ĐƠN (người bán, người mua…)', color: 'FFFCE4D6' },
-      other: { title: 'CHỮ KÝ, TRA CỨU VÀ THÔNG TIN KHÁC', color: 'FFEDEDED' },
-    };
-    const lineAmountAfterTax = (l: PortalLine) => l.totalWithVat ?? (l.amount !== null ? l.amount + (lineVat(l) || 0) : null);
-    // first: chỉ ghi ở dòng đầu của mỗi hóa đơn (STT, các cột tổng tiền → cộng cột không bị trùng).
+    const asNumber = (value: string) => (/^\d+$/.test(value) ? Number(value) : value || null);
+    type Col = { header: string; width: number; text?: boolean; numFmt?: string; first?: boolean; value: (i: PortalInvoice, l?: PortalLine) => unknown };
     const cols: Col[] = [
-      // 1. Đúng 19 cột của file "DANH SÁCH HÓA ĐƠN" cổng xuất.
-      { group: 'list', header: 'STT', width: 7.8, first: true, value: (i) => stt.get(i) },
-      { group: 'list', header: 'Ký hiệu mẫu số', width: 11.7, value: (i) => i.khmshdon },
-      { group: 'list', header: 'Ký hiệu hóa đơn', width: 11.7, value: (i) => i.khhdon },
-      { group: 'list', header: 'Số hóa đơn', width: 11.7, value: (i) => i.shdon },
-      { group: 'list', header: 'Ngày lập', width: 13, value: (i) => i.issueDate },
-      { group: 'list', header: 'MST người bán/MST người xuất hàng', width: 16, value: (i) => i.sellerTaxCode },
-      { group: 'list', header: 'Tên người bán/Tên người xuất hàng', width: 31.25, align: 'left', value: (i) => i.sellerName },
-      { group: 'list', header: 'MST người mua/MST người nhận hàng', width: 16, value: (i) => i.buyerTaxCode },
-      { group: 'list', header: 'Tên người mua/Tên người nhận hàng', width: 31.25, align: 'left', value: (i) => i.buyerName },
-      { group: 'list', header: 'Địa chỉ người mua', width: 31.25, align: 'left', value: (i) => i.extra?.buyerAddress },
-      { group: 'list', header: 'Tổng tiền chưa thuế', width: 15, fmt: MONEY, align: 'right', first: true, value: (i) => i.amountBeforeTax },
-      { group: 'list', header: 'Tổng tiền thuế', width: 14, fmt: MONEY, align: 'right', first: true, value: (i) => i.vatAmount },
-      { group: 'list', header: 'Tổng tiền chiết khấu thương mại', width: 15, fmt: MONEY, align: 'right', first: true, value: (i) => i.extra?.tradeDiscount },
-      { group: 'list', header: 'Tổng tiền phí', width: 12, fmt: MONEY, align: 'right', first: true, value: (i) => i.feeTotal ?? i.extra?.feeTotal },
-      { group: 'list', header: 'Tổng tiền thanh toán', width: 16, fmt: MONEY, align: 'right', first: true, value: (i) => i.totalAmount },
-      { group: 'list', header: 'Đơn vị tiền tệ', width: 9, value: (i) => i.currency },
-      { group: 'list', header: 'Tỷ giá', width: 8, fmt: '#,##0.##', value: (i) => i.extra?.exchangeRate },
-      { group: 'list', header: 'Trạng thái hóa đơn', width: 19.5, align: 'left', value: (i) => i.statusText || STATUS_LABELS[i.status ?? -1] || '' },
-      { group: 'list', header: 'Kết quả kiểm tra hóa đơn', width: 24, align: 'left', value: (i) => i.checkText || PROCESS_LABELS[i.processResult ?? -1] || '' },
-
-      // 2. Bảng hàng hóa — đúng các cột trên hóa đơn (mỗi dòng hàng 1 dòng Excel).
-      { group: 'lines', header: 'Số bảng kê', width: 11, value: (i) => i.extra?.listNo },
-      { group: 'lines', header: 'Ngày bảng kê', width: 11, value: (i) => i.extra?.listDate },
-      { group: 'lines', header: 'STT', width: 6, value: (_i, l) => l?.stt },
-      { group: 'lines', header: 'Tính chất', width: 13, align: 'left', value: (_i, l) => l?.nature },
-      { group: 'lines', header: 'Loại hàng hoá đặc trưng', width: 12, align: 'left', value: (_i, l) => l?.specialType },
-      { group: 'lines', header: 'Mã hàng hóa, dịch vụ', width: 14, align: 'left', value: (_i, l) => l?.code },
-      { group: 'lines', header: 'Tên hàng hóa, dịch vụ', width: 44, align: 'left', value: (_i, l) => l?.name },
-      { group: 'lines', header: 'Đơn vị tính', width: 9, value: (_i, l) => l?.unit },
-      { group: 'lines', header: 'Số lượng', width: 10, fmt: QTY, align: 'right', value: (_i, l) => l?.quantity },
-      { group: 'lines', header: 'Đơn giá', width: 14, fmt: MONEY, align: 'right', value: (_i, l) => l?.unitPrice },
-      { group: 'lines', header: 'Tỷ lệ chiết khấu (%)', width: 9, fmt: '#,##0.##', align: 'right', value: (_i, l) => l?.discountRate },
-      { group: 'lines', header: 'Chiết khấu', width: 12, fmt: MONEY, align: 'right', value: (_i, l) => l?.discount },
-      { group: 'lines', header: 'Thuế suất', width: 8, value: (_i, l) => l?.vatRate },
-      { group: 'lines', header: 'Thành tiền chưa có thuế GTGT', width: 16, fmt: MONEY, align: 'right', value: (_i, l) => l?.amount },
-      { group: 'lines', header: 'Tiền thuế GTGT', width: 14, fmt: MONEY, align: 'right', value: (_i, l) => (l ? lineVat(l) : null) },
-      { group: 'lines', header: 'Thành tiền sau thuế', width: 16, fmt: MONEY, align: 'right', value: (_i, l) => (l ? lineAmountAfterTax(l) : null) },
-      { group: 'lines', header: 'Thông tin khác của dòng hàng', width: 26, align: 'left', value: (_i, l) => l?.note },
-
-      // 3. Cuối hóa đơn: tổng hợp theo thuế suất và tổng tiền.
-      { group: 'totals', header: 'Tổng hợp theo thuế suất (Thuế suất: Tổng tiền chưa thuế / Tổng tiền thuế)', width: 34, align: 'left', value: (i) => i.extra?.vatBreakdown },
-      { group: 'totals', header: 'Tổng tiền chưa thuế (Tổng cộng thành tiền chưa có thuế)', width: 16, fmt: MONEY, align: 'right', first: true, value: (i) => i.amountBeforeTax },
-      { group: 'totals', header: 'Tổng tiền thuế (Tổng cộng tiền thuế)', width: 15, fmt: MONEY, align: 'right', first: true, value: (i) => i.vatAmount },
-      { group: 'totals', header: 'Tổng tiền phí', width: 12, fmt: MONEY, align: 'right', first: true, value: (i) => i.feeTotal ?? i.extra?.feeTotal },
-      { group: 'totals', header: 'Các khoản phí', width: 22, align: 'left', value: (i) => i.extra?.fees },
-      { group: 'totals', header: 'Tổng tiền chiết khấu thương mại', width: 14, fmt: MONEY, align: 'right', first: true, value: (i) => i.extra?.tradeDiscount },
-      { group: 'totals', header: 'Tổng tiền không chịu thuế', width: 14, fmt: MONEY, align: 'right', first: true, value: (i) => i.extra?.nonTaxable },
-      { group: 'totals', header: 'Tổng tiền thuế tiêu thụ đặc biệt', width: 14, fmt: MONEY, align: 'right', first: true, value: (i) => i.extra?.specialTax },
-      { group: 'totals', header: 'Tổng giá trị khác', width: 13, fmt: MONEY, align: 'right', first: true, value: (i) => i.extra?.otherAmount },
-      { group: 'totals', header: 'Tổng tiền thanh toán bằng số', width: 16, fmt: MONEY, align: 'right', first: true, value: (i) => i.totalAmount },
-      { group: 'totals', header: 'Tổng tiền thanh toán bằng chữ', width: 46, align: 'left', value: (i) => i.extra?.amountInWords },
-
-      // 4. Đầu hóa đơn: thông tin người bán, người mua…
-      { group: 'header', header: 'Tên hóa đơn', width: 22, align: 'left', value: (i) => i.extra?.invoiceName },
-      { group: 'header', header: 'Mã của cơ quan thuế', width: 36, value: (i) => i.taxAuthorityCode },
-      { group: 'header', header: 'Địa chỉ người bán', width: 36, align: 'left', value: (i) => i.extra?.sellerAddress },
-      { group: 'header', header: 'Điện thoại người bán', width: 14, value: (i) => i.extra?.sellerPhone },
-      { group: 'header', header: 'Fax người bán', width: 12, value: (i) => i.extra?.sellerFax },
-      { group: 'header', header: 'Email người bán', width: 24, align: 'left', value: (i) => i.extra?.sellerEmail },
-      { group: 'header', header: 'Website người bán', width: 20, align: 'left', value: (i) => i.extra?.sellerWebsite },
-      { group: 'header', header: 'Số tài khoản người bán', width: 20, value: (i) => i.extra?.sellerBankAccount },
-      { group: 'header', header: 'Ngân hàng người bán', width: 30, align: 'left', value: (i) => i.extra?.sellerBank },
-      { group: 'header', header: 'Cửa hàng (mã - tên)', width: 18, align: 'left', value: (i) => i.extra?.sellerStore },
-      { group: 'header', header: 'Họ tên người mua hàng', width: 20, align: 'left', value: (i) => i.extra?.buyerPerson },
-      { group: 'header', header: 'Mã khách hàng', width: 14, value: (i) => i.extra?.buyerCode },
-      { group: 'header', header: 'Điện thoại người mua', width: 14, value: (i) => i.extra?.buyerPhone },
-      { group: 'header', header: 'Email người mua', width: 24, align: 'left', value: (i) => i.extra?.buyerEmail },
-      { group: 'header', header: 'Số tài khoản người mua', width: 20, value: (i) => i.extra?.buyerBankAccount },
-      { group: 'header', header: 'Ngân hàng người mua', width: 26, align: 'left', value: (i) => i.extra?.buyerBank },
-      { group: 'header', header: 'CCCD / số định danh người mua', width: 16, value: (i) => i.extra?.buyerIdNumber },
-      { group: 'header', header: 'Hình thức thanh toán', width: 14, value: (i) => i.extra?.paymentMethod },
-
-      // 5. Chữ ký, tra cứu, thông tin khác.
-      { group: 'other', header: 'Người bán ký ngày', width: 12, value: (i) => i.signDate },
-      { group: 'other', header: 'Đơn vị ký', width: 28, align: 'left', value: (i) => i.extra?.signerName },
-      { group: 'other', header: 'CQT cấp mã ngày', width: 12, value: (i) => i.codeDate },
-      { group: 'other', header: 'Mã tra cứu', width: 18, value: (i) => i.extra?.lookupCode },
-      { group: 'other', header: 'Mã số bí mật', width: 18, value: (i) => i.extra?.secretCode },
-      { group: 'other', header: 'MST đơn vị cung cấp giải pháp HĐĐT', width: 16, value: (i) => i.extra?.providerTaxCode },
-      { group: 'other', header: 'Trạng thái thanh toán', width: 14, value: (i) => i.extra?.paymentStatus },
-      { group: 'other', header: 'Hóa đơn liên quan (thay thế / điều chỉnh)', width: 32, align: 'left', value: (i) => i.extra?.relatedInvoice },
-      { group: 'other', header: 'Mã hồ sơ', width: 14, value: (i) => i.extra?.recordCode },
-      { group: 'other', header: 'Phiên bản XML', width: 9, value: (i) => i.extra?.templateVersion },
-      { group: 'other', header: 'Thông tin khác của hóa đơn', width: 40, align: 'left', value: (i) => i.extra?.otherInfo },
-      { group: 'other', header: 'Ghi chú', width: 34, align: 'left', value: (i) => [i.detailError, ...i.dateWarnings].filter(Boolean).join('; ') },
+      { header: 'Ký hiệu mẫu số', width: 16, value: (i) => asNumber(i.khmshdon) },
+      { header: 'Ký hiệu hóa đơn', width: 16, value: (i) => i.khhdon },
+      { header: 'Số hóa đơn', width: 16, numFmt: '00000000', value: (i) => asNumber(i.shdon) },
+      { header: 'Ngày lập', width: 16, value: (i) => i.issueDate },
+      { header: 'Ngày người bán ký số', width: 16, value: (i) => i.signDate },
+      { header: 'MCCQT', width: 16, value: (i) => i.taxAuthorityCode },
+      { header: 'Ngày CQT ký số', width: 16, value: (i) => i.codeDate },
+      { header: 'Đơn vị tiền tệ', width: 16, value: (i) => i.currency },
+      { header: 'Tỷ giá', width: 16, value: (i) => i.extra?.exchangeRate ?? (i.currency === 'VND' ? 1 : null) },
+      { header: 'Tên người bán/Tên người xuất hàng', width: 35, value: (i) => i.sellerName },
+      { header: 'Người lập', width: 25, value: (i) => i.extra?.creator },
+      { header: 'Điểm bán hàng', width: 16, value: (i) => i.extra?.sellerStore },
+      { header: 'MST người bán/MST người xuất hàng', width: 16, text: true, value: (i) => i.sellerTaxCode },
+      { header: 'Địa chỉ người bán', width: 40, value: (i) => i.extra?.sellerAddress },
+      { header: 'Tên người mua/Tên người nhận hàng', width: 35, value: (i) => i.buyerName },
+      { header: 'Họ tên người mua', width: 25, value: (i) => i.extra?.buyerPerson },
+      { header: 'MST người mua/MST người nhận hàng', width: 16, text: true, value: (i) => i.buyerTaxCode },
+      { header: 'Địa chỉ người mua', width: 40, value: (i) => i.extra?.buyerAddress },
+      { header: 'Địa chỉ giao hàng', width: 40, value: (i) => i.extra?.deliveryAddress },
+      { header: 'Số phương tiện', width: 16, value: (i) => i.extra?.vehicleNo },
+      { header: 'Mã khách hàng', width: 16, value: (i) => i.extra?.buyerCode },
+      { header: 'Căn cước công dân', width: 16, text: true, value: (i) => i.extra?.buyerCitizenId },
+      { header: 'Số hộ chiếu', width: 16, text: true, value: (i) => i.extra?.buyerPassport },
+      { header: 'Hình thức thanh toán', width: 20, value: (i) => i.extra?.paymentMethod },
+      { header: 'Tính chất', width: 25, value: (_i, l) => l?.nature },
+      { header: 'Mã vật tư', width: 16, value: (_i, l) => l?.code },
+      { header: 'Số lô', width: 16, value: (_i, l) => l?.lotNo },
+      { header: 'Hạn sử dụng', width: 16, value: (_i, l) => l?.expiry },
+      { header: 'Tên hàng hóa, dịch vụ', width: 40, value: (_i, l) => l?.name },
+      { header: 'Mã bill', width: 24, text: true, value: (i) => i.extra?.billCode },
+      { header: 'Đơn vị tính', width: 16, value: (_i, l) => l?.unit },
+      { header: 'Số lượng', width: 16, value: (_i, l) => l?.quantity },
+      { header: 'Đơn giá', width: 16, value: (_i, l) => l?.unitPrice },
+      { header: 'Chiết khấu', width: 16, value: (_i, l) => (l ? l.discount ?? 0 : null) },
+      { header: 'Thuế suất', width: 16, value: (_i, l) => l?.vatRate },
+      { header: 'Thành tiền chưa thuế', width: 16, value: (_i, l) => l?.amount },
+      { header: 'Tiền thuế', width: 16, value: (_i, l) => (l ? lineVat(l) : null) },
+      { header: 'Tổng tiền mặt hàng', width: 16, value: (_i, l) => (l ? l.totalWithVat ?? (l.amount !== null ? l.amount + (lineVat(l) || 0) : null) : null) },
+      { header: 'Tổng tiền chiết khấu thương mại', width: 16, first: true, value: (i) => i.extra?.tradeDiscount ?? 0 },
+      { header: 'Tổng tiền phí', width: 16, first: true, value: (i) => i.feeTotal ?? i.extra?.feeTotal },
+      { header: 'Tổng tiền thanh toán', width: 16, first: true, value: (i) => i.totalAmount },
+      { header: 'Trạng thái hóa đơn', width: 20, value: (i) => i.statusText || STATUS_LABELS[i.status ?? -1] || '' },
+      { header: 'Hóa đơn liên quan', width: 16, value: (i) => i.extra?.relatedRef },
+      { header: 'Thông tin liên quan', width: 60, value: (i) => i.extra?.relatedNote },
+      { header: 'Kết quả kiểm tra hóa đơn', width: 25, value: (i) => i.checkText || PROCESS_LABELS[i.processResult ?? -1] || '' },
+      { header: 'Link tra cứu', width: 45, first: true, value: (i) => (i.extra?.lookupUrl ? { text: i.extra.lookupUrl, hyperlink: i.extra.lookupUrl } : null) },
+      { header: 'Mã tra cứu', width: 16, first: true, value: (i) => i.extra?.lookupCode || i.extra?.secretCode },
+      { header: 'Ghi chú XML', width: 16, first: true, value: (i) => [i.hasXml === false ? 'Chưa có file XML' : '', i.extra?.xmlNote, i.detailError].filter(Boolean).join('; ') },
+      { header: 'Thông tin thêm', width: 16, value: (i) => i.extra?.otherInfo },
     ];
-    const stt = new Map<PortalInvoice, number>();
-    // Mua vào / bán ra mỗi loại 1 sheet (như cổng xuất riêng 2 danh sách), cùng một mẫu.
-    const kinds = (['purchase', 'sold'] as InvoiceKind[]).filter((kind) => job.invoices.some((i) => i.kind === kind));
-    for (const kind of kinds.length ? kinds : (['purchase'] as InvoiceKind[])) {
-      const invoices = job.invoices.filter((i) => i.kind === kind);
-      invoices.forEach((invoice, index) => stt.set(invoice, index + 1));
-      const sheet = workbook.addWorksheet(kind === 'purchase' ? 'Mua vào' : 'Bán ra');
-      sheet.columns = cols.map((c) => ({ width: c.width }));
 
-      // Tiêu đề (dòng 3–4) như mẫu của cổng.
-      const title = (row: number, value: string) => {
-        sheet.mergeCells(row, 1, row, cols.length);
-        const cell = sheet.getCell(row, 1);
-        cell.value = value;
-        cell.font = { ...FONT, bold: true };
-        cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
-      };
-      title(3, `DANH SÁCH HÓA ĐƠN ${kind === 'purchase' ? 'MUA VÀO' : 'BÁN RA'}`);
-      title(4, job.periods?.[kind] || job.period || '');
-
-      // Dòng 5: tên nhóm cột (gộp ô theo nhóm, cùng màu với đầu cột).
-      let start = 0;
-      while (start < cols.length) {
-        let end = start;
-        while (end + 1 < cols.length && cols[end + 1].group === cols[start].group) end += 1;
-        if (end > start) sheet.mergeCells(5, start + 1, 5, end + 1);
-        const cell = sheet.getCell(5, start + 1);
-        cell.value = GROUPS[cols[start].group].title;
-        cell.font = { ...FONT, bold: true };
-        cell.border = BORDER;
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: GROUPS[cols[start].group].color } };
-        cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
-        start = end + 1;
-      }
-      sheet.getRow(5).height = 22;
-
-      // Đầu bảng (dòng 6).
-      const head = sheet.getRow(6);
-      head.height = 50;
-      cols.forEach((c, index) => {
-        const cell = head.getCell(index + 1);
-        cell.value = c.header;
-        cell.font = { ...FONT, bold: true };
-        cell.border = BORDER;
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: GROUPS[c.group].color } };
-        cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
-      });
-
-      // Dữ liệu từ dòng 7.
-      let r = 7;
-      for (const invoice of invoices) {
-        const lines: (PortalLine | undefined)[] = invoice.lines.length ? invoice.lines : [undefined];
-        lines.forEach((line, lineIndex) => {
-          const row = sheet.getRow(r);
-          cols.forEach((c, index) => {
-            const cell = row.getCell(index + 1);
-            const value = c.first && lineIndex > 0 ? null : c.value(invoice, line);
-            cell.value = value === undefined || value === '' ? null : (value as ExcelJS.CellValue);
-            cell.font = FONT;
-            cell.border = BORDER;
-            if (c.fmt) cell.numFmt = c.fmt;
-            else cell.numFmt = '@';
-            cell.alignment = { horizontal: c.align || 'center', vertical: 'middle', wrapText: !c.fmt };
-          });
-          r += 1;
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('Sheet1');
+    sheet.columns = cols.map((c) => ({ width: c.width }));
+    const head = sheet.getRow(1);
+    cols.forEach((c, index) => {
+      const cell = head.getCell(index + 1);
+      cell.value = c.header;
+      cell.font = { bold: true, name: 'Calibri' };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFDE047' } };
+      cell.alignment = { horizontal: 'center', vertical: 'middle' };
+    });
+    let r = 2;
+    for (const invoice of invoices) {
+      const lines: (PortalLine | undefined)[] = invoice.lines.length ? invoice.lines : [undefined];
+      lines.forEach((line, lineIndex) => {
+        const row = sheet.getRow(r);
+        cols.forEach((c, index) => {
+          const value = c.first && lineIndex > 0 ? null : c.value(invoice, line);
+          const cell = row.getCell(index + 1);
+          cell.value = value === undefined || value === '' ? null : (value as ExcelJS.CellValue);
+          if (c.text) cell.numFmt = '@';
+          if (c.numFmt) cell.numFmt = c.numFmt;
+          if (value && typeof value === 'object') cell.font = { color: { argb: 'FF0563C1' }, underline: true };
         });
-      }
-      sheet.views = [{ state: 'frozen', ySplit: 6, xSplit: 4 }]; // giữ cột STT, mẫu số, ký hiệu, số khi cuộn ngang
-      sheet.autoFilter = { from: { row: 6, column: 1 }, to: { row: 6, column: cols.length } };
+        r += 1;
+      });
     }
-    return Buffer.from(await workbook.xlsx.writeBuffer());
+    sheet.views = [{ state: 'frozen', ySplit: 1 }];
+
+    // Tên file như mẫu: mua_chi_tiet_<từ ngày>_<đến ngày>_<MST công ty>.xlsx
+    const days = invoices.map((invoice) => toDay(invoice.issueDate)).filter(Boolean);
+    const iso = (day: number) => (day ? `${String(day).slice(0, 4)}-${String(day).slice(4, 6)}-${String(day).slice(6, 8)}` : '');
+    const periodDays = /từ ngày\s*(\d{2}\/\d{2}\/\d{4}).*đến ngày\s*(\d{2}\/\d{2}\/\d{4})/i.exec(job.periods?.[kind] || job.period || '');
+    const from = periodDays ? toDay(periodDays[1]) : days.length ? Math.min(...days) : 0;
+    const to = periodDays ? toDay(periodDays[2]) : days.length ? Math.max(...days) : 0;
+    const counts = new Map<string, number>();
+    for (const invoice of invoices) {
+      const own = kind === 'purchase' ? invoice.buyerTaxCode : invoice.sellerTaxCode;
+      if (own) counts.set(own, (counts.get(own) || 0) + 1);
+    }
+    const ownTaxCode = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+    const filename = [kind === 'purchase' ? 'mua_chi_tiet' : 'ban_chi_tiet', iso(from), iso(to), ownTaxCode].filter(Boolean).join('_') + '.xlsx';
+    return { buffer: Buffer.from(await workbook.xlsx.writeBuffer()), filename };
   }
 
   async xmlZip(ownerId: number, id: string): Promise<Buffer> {

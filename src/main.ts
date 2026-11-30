@@ -48,6 +48,8 @@ async function bootstrap() {
     origin: origins,
     // Cookie phiên đăng nhập (httpOnly) gửi kèm từ frontend.
     credentials: true,
+    // Cho trình duyệt đọc tên file máy chủ đặt khi tải về (vd mua_chi_tiet_<từ>_<đến>_<MST>.xlsx).
+    exposedHeaders: ['Content-Disposition'],
   });
   app.useGlobalPipes(
     new ValidationPipe({

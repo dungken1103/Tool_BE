@@ -15,13 +15,21 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { Response } from 'express';
 import { memoryStorage } from 'multer';
 import { loadUploadedWorkbook } from '../common/excel-file';
+import { CompanyScoped, CurrentUser, StaffOnly } from '../auth/auth.guard';
+import { AuthService } from '../auth/auth.service';
+import type { UserView } from '../auth/auth.types';
 import { buildRulesWorkbook, parseRulesWorkbook } from './rules-excel';
 import { CompanyService } from './company.service';
 import { AccountingRule, CatalogObject, CompanySettings, NameAlias } from './company.types';
 
+/** Mọi API có `:id` chỉ cho tài khoản được phân công ty đó (admin / quản lý thấy tất cả). */
+@CompanyScoped()
 @Controller('companies')
 export class CompanyController {
-  constructor(private readonly companyService: CompanyService) {}
+  constructor(
+    private readonly companyService: CompanyService,
+    private readonly auth: AuthService,
+  ) {}
 
   /** Đọc file quy tắc (.xlsx / .xls) → danh sách quy tắc để người dùng xem lại rồi mới lưu. */
   @Post('rules/import')
@@ -44,10 +52,14 @@ export class CompanyController {
   }
 
   @Get()
-  list() {
-    return this.companyService.list();
+  async list(@CurrentUser() user: UserView) {
+    const allowed = await this.auth.companyIdsFor(user);
+    const companies = await this.companyService.list();
+    return allowed ? companies.filter((company) => allowed.has(company.id)) : companies;
   }
 
+  /** Chỉ admin / quản lý thêm công ty. */
+  @StaffOnly()
   @Post()
   create(@Body() body: { name: string }) {
     return this.companyService.create(body?.name);

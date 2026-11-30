@@ -2,6 +2,7 @@ import { Body, Controller, Get, Param, Post, Query, Res, UploadedFiles, UseInter
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { memoryStorage } from 'multer';
+import JSZip from 'jszip';
 import { CurrentUser } from '../auth/auth.guard';
 import { UserView } from '../auth/auth.types';
 import { InvoiceKind, TaxPortalService } from './taxportal.service';
@@ -63,10 +64,35 @@ export class TaxPortalController {
     return this.portal.cancel(user.id, id);
   }
 
-  @Get('sync/:id/excel')
-  async excel(@CurrentUser() user: UserView, @Param('id') id: string, @Res() response: Response) {
-    const buffer = await this.portal.excel(user.id, id);
-    response.set({ 'Content-Type': XLSX_MIME, 'Content-Disposition': 'attachment; filename="Bang_ke_hoa_don.xlsx"', 'Content-Length': buffer.length });
+  /** File chi tiết theo mẫu mua_chi_tiet / ban_chi_tiet (49 cột). */
+  @Get('sync/:id/detail/:kind')
+  async detail(@CurrentUser() user: UserView, @Param('id') id: string, @Param('kind') kind: string, @Res() response: Response) {
+    const { buffer, filename } = await this.portal.excelDetail(user.id, id, kind === 'sold' ? 'sold' : 'purchase');
+    response.set({
+      'Content-Type': XLSX_MIME,
+      'Content-Disposition': `attachment; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+      'Content-Length': buffer.length,
+    });
+    response.end(buffer);
+  }
+
+  /**
+   * Gộp các file PDF hóa đơn gốc (tiện ích extension-sync tải từ trang tra cứu của nhà cung cấp) thành 1 file .zip.
+   * Không lưu gì trên máy chủ.
+   */
+  @Post('pdf-zip')
+  @UseInterceptors(FileFieldsInterceptor([{ name: 'files', maxCount: 2000 }], { storage: memoryStorage(), limits: { fileSize: 50 * 1024 * 1024, files: 2000 } }))
+  async pdfZip(@UploadedFiles() groups: Record<string, Express.Multer.File[] | undefined>, @Res() response: Response) {
+    const zip = new JSZip();
+    const used = new Set<string>();
+    for (const file of groups?.files || []) {
+      let name = Buffer.from(file.originalname, 'latin1').toString('utf8').replace(/[\\/:*?"<>|]+/g, '_') || 'hoa_don.pdf';
+      for (let i = 2; used.has(name); i += 1) name = name.replace(/(\.pdf)?$/i, `_${i}.pdf`);
+      used.add(name);
+      zip.file(name, file.buffer);
+    }
+    const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+    response.set({ 'Content-Type': 'application/zip', 'Content-Disposition': 'attachment; filename="Hoa_don_PDF_goc.zip"', 'Content-Length': buffer.length });
     response.end(buffer);
   }
 

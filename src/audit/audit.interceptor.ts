@@ -53,6 +53,7 @@ function describe(method: string, path: string, request: AuthRequest, body: Body
     }
     case 'PATCH /auth/users/:id/password': return { action: 'user.reset_password', summary: `Đặt lại mật khẩu người dùng #${params.id}`, entityType: 'user', entityId: params.id };
     case 'POST /auth/users/:id/logout': return { action: 'user.force_logout', summary: `Buộc đăng xuất người dùng #${params.id}`, entityType: 'user', entityId: params.id };
+    case 'PUT /auth/access/:id': return { action: 'user.company_access', summary: `Phân ${count(body?.companyIds)} công ty cho người dùng #${params.id}`, entityType: 'user', entityId: params.id };
     case 'DELETE /auth/users/:id': return { action: 'user.delete', summary: `Xóa người dùng #${params.id}`, entityType: 'user', entityId: params.id };
 
     case 'POST /statement/extract': return { action: 'statement.extract', summary: `Bóc tách sao kê: ${fileNames(request)}${body?.force === 'true' ? ' (đọc lại bằng AI)' : ''}` };
