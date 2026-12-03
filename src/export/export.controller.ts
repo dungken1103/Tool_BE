@@ -2,6 +2,9 @@ import { Body, Controller, Post, Res } from '@nestjs/common';
 import { Response } from 'express';
 import { ExportService } from './export.service';
 import { ExportBundle, ObjectRow, StatementReport, VoucherRow } from './export.types';
+import { VoucherKind, formatOf, voucherFileName } from './voucher-templates';
+
+type VoucherBody = { rows: VoucherRow[]; format?: string };
 
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
@@ -18,24 +21,30 @@ function sendXlsx(response: Response, buffer: Buffer, fileName: string, contentT
 export class ExportController {
   constructor(private readonly exportService: ExportService) {}
 
+  // format: phần mềm nhận file (ASP, AMIS, SME); không gửi → ASP như trước.
   @Post('receipts')
-  async receipts(@Body() body: { rows: VoucherRow[] }, @Res() response: Response) {
-    sendXlsx(response, await this.exportService.receipts(body?.rows), 'Phieu_thu_tien_gui.xlsx');
+  receipts(@Body() body: VoucherBody, @Res() response: Response) {
+    return this.sendVoucher('receipts', body, response);
   }
 
   @Post('payments')
-  async payments(@Body() body: { rows: VoucherRow[] }, @Res() response: Response) {
-    sendXlsx(response, await this.exportService.payments(body?.rows), 'Phieu_chi_tien_gui.xlsx');
+  payments(@Body() body: VoucherBody, @Res() response: Response) {
+    return this.sendVoucher('payments', body, response);
   }
 
   @Post('cash-receipts')
-  async cashReceipts(@Body() body: { rows: VoucherRow[] }, @Res() response: Response) {
-    sendXlsx(response, await this.exportService.cashReceipts(body?.rows), 'Phieu_thu_tien_mat.xlsx');
+  cashReceipts(@Body() body: VoucherBody, @Res() response: Response) {
+    return this.sendVoucher('cashReceipts', body, response);
   }
 
   @Post('cash-payments')
-  async cashPayments(@Body() body: { rows: VoucherRow[] }, @Res() response: Response) {
-    sendXlsx(response, await this.exportService.cashPayments(body?.rows), 'Phieu_chi_tien_mat.xlsx');
+  cashPayments(@Body() body: VoucherBody, @Res() response: Response) {
+    return this.sendVoucher('cashPayments', body, response);
+  }
+
+  private async sendVoucher(kind: VoucherKind, body: VoucherBody, response: Response) {
+    const format = formatOf(body?.format);
+    sendXlsx(response, await this.exportService.voucher(kind, format, body?.rows), voucherFileName(kind, format));
   }
 
   @Post('new-objects')
@@ -50,6 +59,6 @@ export class ExportController {
 
   @Post('all')
   async all(@Body() body: ExportBundle, @Res() response: Response) {
-    sendXlsx(response, await this.exportService.bundle(body), 'Sao_ke_va_chung_tu.zip', 'application/zip');
+    sendXlsx(response, await this.exportService.bundle(body, formatOf(body?.format)), 'Sao_ke_va_chung_tu.zip', 'application/zip');
   }
 }

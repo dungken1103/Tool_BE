@@ -391,7 +391,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
   async setCompanyAccess(userId: number, companyIds: string[]) {
     const { rows } = await this.pool.query<UserRow>('SELECT * FROM users WHERE id = $1', [userId]);
     if (!rows[0]) throw new NotFoundException('Không tìm thấy người dùng.');
-    const ids = [...new Set((companyIds || []).filter((id) => /^[w-]+$/.test(id)))];
+    const ids = [...new Set((companyIds || []).filter((id) => /^[\w-]+$/.test(id)))];
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');

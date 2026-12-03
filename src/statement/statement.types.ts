@@ -29,6 +29,10 @@ export interface ExtractedTransaction {
   pageNumber: number;
   sourceFileIndex: number;
   uncertainFields: string[];
+  /** Số tài khoản ngân hàng của BÊN KIA (cột "Số tài khoản đối ứng" nếu sao kê có), không phải TK kế toán. */
+  counterAccount?: string;
+  /** Tên tài khoản của bên kia (cột "Tên tài khoản đối ứng" nếu sao kê có) — dùng tìm mã đối tượng trong danh mục. */
+  counterName?: string;
   /** Trùng với giao dịch này (id) ở tệp sao kê khác cùng tài khoản — không xuất phiếu. */
   duplicateOf?: string;
 }

@@ -18,10 +18,12 @@ export interface ParsedStatement {
     creditAmount: number | null;
     balance: number | null;
     uncertainFields: string[];
+    counterAccount?: string;
+    counterName?: string;
   }[];
 }
 
-type Field = 'date' | 'documentNo' | 'description' | 'debit' | 'credit' | 'amount' | 'direction' | 'balance';
+type Field = 'date' | 'documentNo' | 'description' | 'debit' | 'credit' | 'amount' | 'direction' | 'balance' | 'counterName' | 'counterAccount';
 
 /** Chữ thường, bỏ dấu, gộp khoảng trắng — để so tiêu đề cột. */
 const plain = (value: string) =>
@@ -37,6 +39,9 @@ const HEADER_PATTERNS: [Field, RegExp][] = [
   ['description', /(dien giai|noi dung|mo ta|description|details?|remark|narrative|chi tiet)/],
   ['direction', /^(loai( giao dich)?|no\/co|d\/c|dr\/cr|type)$/],
   ['amount', /(^so tien$|^amount$|so tien giao dich|transaction amount)/],
+  // Tài khoản ngân hàng của BÊN KIA (không phải TK của công ty ở phần đầu trang). Bỏ "mã định danh / virtual account".
+  ['counterName', /^(?!.*(ma dinh danh|virtual)).*(ten tai khoan doi ung|ten tk doi ung|corresponsive name|ten (don vi|nguoi) (thu huong|chuyen|nhan|huong)|ten doi tac|ten tai khoan (nguoi )?(chuyen|nhan|thu huong)|beneficiary name|remitter name|counter ?party name)/],
+  ['counterAccount', /^(?!ten )(?!.*(ma dinh danh|virtual)).*(so tai khoan doi ung|^tai khoan doi ung|so tk doi ung|^tk doi ung|corresponsive account|(so )?(tai khoan|tk) (nguoi )?(chuyen|nhan|thu huong|doi tac)|beneficiary account|remitter account|counter ?party account|account no\.? of (beneficiary|remitter))/],
 ];
 
 /** Ô trong ExcelJS → chữ (kể cả công thức, rich text, ô gộp trống). */
@@ -210,10 +215,13 @@ function readTopInfo(sheet: ExcelJS.Worksheet, headerRow: number): Partial<State
   if (branch) header.branch = branch;
   const opening = valueAfter(/^(so du dau( ky)?|opening balance|so du dau ngay)\b/);
   if (opening) header.openingBalance = parseAmount(opening);
+  // Vd Vietcombank in "Số dư cuối kỳ" ở phần đầu, bảng không có dòng cuối.
+  const closing = valueAfter(/^(so du cuoi( ky)?|closing balance|so du cuoi ngay)\b/);
+  if (closing) header.closingBalance = parseAmount(closing);
 
   // Kỳ sao kê: "Từ ngày 01/01/2025 đến ngày 30/06/2025" (cùng ô hoặc ô rời).
   const allText = lines.map((cells) => cells.join(' ')).join(' \n ');
-  const period = /(tu ngay|from)[^\d]*(\d{1,2}[/.-]\d{1,2}[/.-]\d{4})[^\d]*(den ngay|to)[^\d]*(\d{1,2}[/.-]\d{1,2}[/.-]\d{4})/.exec(plain(allText));
+  const period = /\b(tu ngay|tu:|from)[^\d]*(\d{1,2}[/.-]\d{1,2}[/.-]\d{4})[^\d]*(den ngay|den:|to)[^\d]*(\d{1,2}[/.-]\d{1,2}[/.-]\d{4})/.exec(plain(allText));
   if (period) {
     const fix = (value: string) => value.replace(/[.-]/g, '/').replace(/^(\d)\//, '0$1/').replace(/\/(\d)\//, '/0$1/');
     header.periodFrom = fix(period[2]);
@@ -294,6 +302,8 @@ function parseSheet(sheet: ExcelJS.Worksheet): ParsedStatement | null {
       creditAmount: Math.abs(credit ?? 0),
       balance,
       uncertainFields: [],
+      ...(columns.has('counterAccount') && cellText(cell(row, 'counterAccount')) ? { counterAccount: cellText(cell(row, 'counterAccount')).replace(/\s+/g, '') } : {}),
+      ...(columns.has('counterName') && cellText(cell(row, 'counterName')) ? { counterName: cellText(cell(row, 'counterName')).replace(/\s+/g, ' ') } : {}),
     });
   }
   if (!transactions.length) return null;
@@ -318,6 +328,13 @@ function parseSheet(sheet: ExcelJS.Worksheet): ParsedStatement | null {
 }
 
 /** Đọc sheet đầu tiên có bảng giao dịch. null = không nhận ra bảng sao kê. */
+/** Dự phòng khi trong file không ghi tên ngân hàng: đoán theo tên tệp, vd "Vietcombank_Account_Statement_T11.xls", "BIDV-T11.xlsx". */
+export function bankFromFileName(name: string): string | null {
+  // Gạch dưới / gạch nối thành dấu cách để các mẫu có ranh giới từ (\bbidv\b…) khớp được.
+  const text = plain(name.replace(/\.[a-z]+$/i, '').replace(/[_\-.]+/g, ' '));
+  return BANKS.find(([pattern]) => pattern.test(text))?.[1] ?? null;
+}
+
 export function parseStatementWorkbook(workbook: ExcelJS.Workbook): ParsedStatement | null {
   for (const sheet of workbook.worksheets) {
     const parsed = parseSheet(sheet);

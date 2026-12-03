@@ -62,6 +62,8 @@ export interface NameAlias {
   /** Nhiều từ khóa cách nhau bằng `|`. */
   keyword: string;
   name: string;
+  /** Chỉ áp cho tiền vào / tiền ra; bỏ trống = cả hai. */
+  direction?: 'IN' | 'OUT';
 }
 
 export interface NumberingSettings {

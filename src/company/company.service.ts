@@ -296,7 +296,12 @@ export class CompanyService {
     return this.update(id, (company) => {
       company.aliases = aliases
         .filter((alias) => alias?.keyword?.trim() && alias.name?.trim())
-        .map((alias) => ({ id: alias.id || randomUUID(), keyword: alias.keyword.trim(), name: alias.name.trim() }));
+        .map((alias) => ({
+          id: alias.id || randomUUID(),
+          keyword: alias.keyword.trim(),
+          name: alias.name.trim(),
+          ...(alias.direction === 'IN' || alias.direction === 'OUT' ? { direction: alias.direction } : {}),
+        }));
     });
   }
 

@@ -13,32 +13,30 @@ import {
 } from './export.types';
 import { buildStatementReport } from './statement-report';
 import { writeWithArialDefault } from './workbook-text';
-import { CASH_PAYMENT_TEMPLATE, CASH_RECEIPT_TEMPLATE, PAYMENT_TEMPLATE, RECEIPT_EXTRA_COLUMNS, RECEIPT_TEMPLATE, TEMPLATE_HEADER_ROW } from './templates';
+import { PURCHASE_COLUMNS, PURCHASE_FILE, PURCHASE_HEADER_ROW } from './purchase-template';
+import { ExportFormat, VOUCHER_TEMPLATES, VoucherKind, voucherFileName, voucherLabel } from './voucher-templates';
 
 const TEMPLATE_DIR = path.resolve(__dirname, '..', '..', 'templates');
 const MONEY_FORMAT = '#,##0';
 const DATE_FORMAT = 'dd/mm/yyyy';
+const VOUCHER_KINDS: VoucherKind[] = ['receipts', 'payments', 'cashReceipts', 'cashPayments'];
 
 @Injectable()
 export class ExportService {
-  receipts(rows: VoucherRow[]) {
-    return this.fillTemplate(RECEIPT_TEMPLATE.file, RECEIPT_TEMPLATE.columns, rows, RECEIPT_EXTRA_COLUMNS);
+  /** Phiếu thu / chi theo mẫu của phần mềm đã chọn (ASP, AMIS, SME). */
+  voucher(kind: VoucherKind, format: ExportFormat, rows: VoucherRow[]) {
+    const template = VOUCHER_TEMPLATES[format][kind];
+    if (!template) throw new BadRequestException(`Chưa có mẫu ${voucherLabel(kind)} cho ${format}.`);
+    return this.fillTemplate(template.file, template.columns, rows, template.extraColumns, template.headerRow);
   }
 
-  payments(rows: VoucherRow[]) {
-    return this.fillTemplate(PAYMENT_TEMPLATE.file, PAYMENT_TEMPLATE.columns, rows);
+  /** Chứng từ mua hàng trong nước (mẫu ASP). */
+  purchaseVoucher(rows: VoucherRow[]) {
+    return this.fillTemplate(PURCHASE_FILE, PURCHASE_COLUMNS, rows, [], PURCHASE_HEADER_ROW);
   }
 
-  cashReceipts(rows: VoucherRow[]) {
-    return this.fillTemplate(CASH_RECEIPT_TEMPLATE.file, CASH_RECEIPT_TEMPLATE.columns, rows);
-  }
-
-  cashPayments(rows: VoucherRow[]) {
-    return this.fillTemplate(CASH_PAYMENT_TEMPLATE.file, CASH_PAYMENT_TEMPLATE.columns, rows);
-  }
-
-  /** Điền dữ liệu vào chính file mẫu: giữ dòng 1–8, xóa dòng ví dụ, ghi từ dòng 9 với định dạng của dòng ví dụ. */
-  private async fillTemplate(fileName: string, columns: TemplateColumn[], rows: VoucherRow[], extraColumns: TemplateColumn[] = []) {
+  /** Điền dữ liệu vào chính file mẫu: giữ phần tiêu đề, xóa dòng ví dụ, ghi ngay dưới dòng tiêu đề cột với định dạng của dòng ví dụ. */
+  private async fillTemplate(fileName: string, columns: TemplateColumn[], rows: VoucherRow[], extraColumns: TemplateColumn[] = [], headerRowNumber = 8) {
     if (!Array.isArray(rows) || !rows.length) {
       throw new BadRequestException('Không có dòng dữ liệu để xuất.');
     }
@@ -46,7 +44,7 @@ export class ExportService {
     await workbook.xlsx.readFile(path.join(TEMPLATE_DIR, fileName));
     const sheet = workbook.worksheets[0];
 
-    const headerRow = sheet.getRow(TEMPLATE_HEADER_ROW);
+    const headerRow = sheet.getRow(headerRowNumber);
     columns.forEach((column, index) => {
       const actual = headerRow.getCell(index + 1).text.trim();
       if (actual !== column.header) {
@@ -56,7 +54,7 @@ export class ExportService {
       }
     });
 
-    const firstDataRow = TEMPLATE_HEADER_ROW + 1;
+    const firstDataRow = headerRowNumber + 1;
     const sampleStyles = columns.map((_, index) =>
       JSON.parse(JSON.stringify(sheet.getRow(firstDataRow).getCell(index + 1).style || {})) as Partial<ExcelJS.Style>,
     );
@@ -87,7 +85,7 @@ export class ExportService {
       allColumns.forEach((column, columnIndex) => {
         const cell = row.getCell(columnIndex + 1);
         cell.style = JSON.parse(JSON.stringify(sampleStyles[columnIndex]));
-        this.writeCell(cell, column, data[column.key]);
+        this.writeCell(cell, column, column.value ?? (column.key ? data[column.key] : null));
       });
       row.commit();
     });
@@ -96,7 +94,7 @@ export class ExportService {
   }
 
   private writeCell(cell: ExcelJS.Cell, column: TemplateColumn, value: CellValue) {
-    if (value === null || value === undefined || value === '') {
+    if (!column.key || value === null || value === undefined || value === '') {
       cell.value = null;
       return;
     }
@@ -161,13 +159,14 @@ export class ExportService {
   }
 
   /** Gói mọi file vào một .zip; từng file bên trong giữ nguyên mẫu để import được. */
-  async bundle(body: ExportBundle) {
+  async bundle(body: ExportBundle, format: ExportFormat) {
     const files: [string, Promise<Buffer>][] = [];
     if (body?.statement?.transactions?.length) files.push(['Sao_ke_tai_khoan.xlsx', this.statementReport(body.statement)]);
-    if (body?.receipts?.length) files.push(['Phieu_thu_tien_gui.xlsx', this.receipts(body.receipts)]);
-    if (body?.payments?.length) files.push(['Phieu_chi_tien_gui.xlsx', this.payments(body.payments)]);
-    if (body?.cashReceipts?.length) files.push(['Phieu_thu_tien_mat.xlsx', this.cashReceipts(body.cashReceipts)]);
-    if (body?.cashPayments?.length) files.push(['Phieu_chi_tien_mat.xlsx', this.cashPayments(body.cashPayments)]);
+    // Loại phiếu phần mềm chưa có mẫu (vd Phiếu chi tiền gửi AMIS) thì bỏ qua, các file khác vẫn tải được.
+    for (const kind of VOUCHER_KINDS) {
+      const rows = body?.[kind];
+      if (rows?.length && VOUCHER_TEMPLATES[format][kind]) files.push([voucherFileName(kind, format), this.voucher(kind, format, rows)]);
+    }
     if (body?.newObjects?.length) files.push(['Danh_sach_doi_tuong_moi.xlsx', this.newObjects(body.newObjects)]);
     if (!files.length) throw new BadRequestException('Không có dữ liệu để xuất.');
     const zip = new JSZip();

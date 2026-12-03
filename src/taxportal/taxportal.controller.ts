@@ -6,13 +6,18 @@ import JSZip from 'jszip';
 import { CurrentUser } from '../auth/auth.guard';
 import { UserView } from '../auth/auth.types';
 import { InvoiceKind, TaxPortalService } from './taxportal.service';
+import { ExportService } from '../export/export.service';
+import { PurchaseOptions, purchaseRows } from './purchase-voucher';
 
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
 /** Lấy hóa đơn từ cổng hoadondientu.gdt.gov.vn bằng tài khoản người nộp thuế (mỗi tài khoản công cụ một phiên riêng). */
 @Controller('tax-portal')
 export class TaxPortalController {
-  constructor(private readonly portal: TaxPortalService) {}
+  constructor(
+    private readonly portal: TaxPortalService,
+    private readonly exports: ExportService,
+  ) {}
 
   @Get('captcha')
   captcha() {
@@ -65,6 +70,15 @@ export class TaxPortalController {
   }
 
   /** File chi tiết theo mẫu mua_chi_tiet / ban_chi_tiet (49 cột). */
+  /** Chứng từ mua hàng trong nước (mẫu ASP) từ hóa đơn mua vào của lần lấy này. */
+  @Post('sync/:id/purchase-voucher')
+  async purchaseVoucher(@CurrentUser() user: UserView, @Param('id') id: string, @Body() body: PurchaseOptions, @Res() response: Response) {
+    const job = this.portal.getJob(user.id, id, true) as { invoices?: Parameters<typeof purchaseRows>[0] };
+    const buffer = await this.exports.purchaseVoucher(purchaseRows(job.invoices || [], body || {}));
+    response.set({ 'Content-Type': XLSX_MIME, 'Content-Disposition': 'attachment; filename="Mua_hang_trong_nuoc.xlsx"', 'Content-Length': buffer.length });
+    response.end(buffer);
+  }
+
   @Get('sync/:id/detail/:kind')
   async detail(@CurrentUser() user: UserView, @Param('id') id: string, @Param('kind') kind: string, @Res() response: Response) {
     const { buffer, filename } = await this.portal.excelDetail(user.id, id, kind === 'sold' ? 'sold' : 'purchase');

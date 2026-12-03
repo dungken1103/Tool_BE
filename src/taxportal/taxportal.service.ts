@@ -989,8 +989,15 @@ export class TaxPortalService {
   /** Ngày ký / ngày cấp mã khác ngày lập (theo quy định phải cùng ngày hoặc cấp mã ngay sau khi ký). */
   private dateWarnings(invoice: PortalInvoice) {
     const warnings: string[] = [];
-    if (invoice.signDate && invoice.issueDate && invoice.signDate !== invoice.issueDate) warnings.push(`Ngày ký ${invoice.signDate} khác ngày lập`);
-    if (invoice.codeDate && invoice.issueDate && invoice.codeDate !== invoice.issueDate) warnings.push(`Ngày cấp mã ${invoice.codeDate} khác ngày lập`);
+    /** Lệch so với ngày lập: "(2 ngày sau)" / "(1 ngày trước)"; không đọc được ngày thì bỏ phần trong ngoặc. */
+    const offset = (date: string) => {
+      const from = this.dayValue(invoice.issueDate), to = this.dayValue(date);
+      if (!from || !to) return '';
+      const days = Math.round((to - from) / 86_400_000);
+      return days ? ` (${Math.abs(days)} ngày ${days > 0 ? 'sau' : 'trước'})` : '';
+    };
+    if (invoice.signDate && invoice.issueDate && invoice.signDate !== invoice.issueDate) warnings.push(`Ngày ký ${invoice.signDate} khác ngày lập${offset(invoice.signDate)}`);
+    if (invoice.codeDate && invoice.issueDate && invoice.codeDate !== invoice.issueDate) warnings.push(`Ngày cấp mã ${invoice.codeDate} khác ngày lập${offset(invoice.codeDate)}`);
     return warnings;
   }
 

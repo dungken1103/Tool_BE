@@ -6,6 +6,8 @@ export interface TemplateColumn {
   key: string;
   header: string;
   type: ColumnType;
+  /** Giá trị cố định cho mọi dòng (bỏ qua dữ liệu dòng), vd mã lý do thu / chi của MISA SME. */
+  value?: CellValue;
 }
 
 /** Dòng dữ liệu đã dựng sẵn ở frontend, key theo `TemplateColumn.key`. */
@@ -48,6 +50,8 @@ export interface StatementReport {
 }
 
 export interface ExportBundle {
+  /** Phần mềm nhận file import: ASP (mặc định), AMIS, SME. */
+  format?: string;
   statement?: StatementReport;
   receipts?: VoucherRow[];
   payments?: VoucherRow[];

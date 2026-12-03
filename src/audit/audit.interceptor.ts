@@ -1,6 +1,10 @@
 import { CallHandler, ExecutionContext, HttpException, Injectable, NestInterceptor } from '@nestjs/common';
-import { Observable, catchError, tap, throwError } from 'rxjs';
+import { ConfigService } from '@nestjs/config';
+import type { Response } from 'express';
+import * as path from 'path';
+import { Observable, catchError, from, switchMap, tap, throwError } from 'rxjs';
 import type { AuthRequest, UserView } from '../auth/auth.types';
+import { CompanySnapshot, aliasLabel, countChange, diffById, diffSettings, preview, readCompany, ruleLabel } from './audit-changes';
 import { AuditService } from './audit.service';
 
 interface Described {
@@ -14,6 +18,14 @@ interface Described {
 
 type Body = Record<string, unknown> | undefined;
 
+/** Dữ liệu thêm để mô tả cụ thể: công ty trước / sau khi sửa, tên file trả về. */
+interface Context {
+  before: CompanySnapshot | null;
+  after: CompanySnapshot | null;
+  /** Tên file máy chủ trả về (header Content-Disposition) khi xuất / tải file. */
+  download: string;
+}
+
 const CATALOG_LABELS: Record<string, string> = { customers: 'khách hàng', suppliers: 'nhà cung cấp', employees: 'nhân viên' };
 const EXPORT_LABELS: Record<string, string> = {
   receipts: 'Phiếu thu tiền gửi',
@@ -22,23 +34,69 @@ const EXPORT_LABELS: Record<string, string> = {
   'cash-payments': 'Phiếu chi tiền mặt',
   'new-objects': 'Danh sách đối tượng mới',
   statement: 'Sao kê chi tiết',
-  all: 'Tất cả (.zip)',
+  all: 'Sao kê + chứng từ (.zip)',
 };
+const FEATURE_LABELS: Record<string, string> = { statement: 'Sao kê ngân hàng', invoices: 'Hóa đơn điện tử', invoiceSync: 'Đồng bộ hóa đơn', labor: 'Thông tin người lao động' };
 const CONTROL_LABELS: Record<string, string> = { pause: 'Tạm dừng', resume: 'Tiếp tục', cancel: 'Hủy' };
+const INVOICE_KINDS: Record<string, string> = { purchase: 'mua vào', sold: 'bán ra' };
+const UPLOAD_GROUPS: Record<string, string> = { purchase: 'mua vào', sold: 'bán ra', files: '' };
 
-const fileNames = (request: AuthRequest) => {
-  const files = [request.file, ...((request.files as Express.Multer.File[] | undefined) || [])].filter(Boolean) as Express.Multer.File[];
-  return files.map((file) => Buffer.from(file.originalname, 'latin1').toString('utf8')).join(', ');
-};
+/** Tệp tải lên: FileInterceptor (file), FilesInterceptor (mảng) hoặc FileFieldsInterceptor (nhóm theo tên ô). */
+function uploads(request: AuthRequest): { name: string; group: string }[] {
+  const decode = (file: Express.Multer.File) => Buffer.from(file.originalname, 'latin1').toString('utf8');
+  const list: { name: string; group: string }[] = request.file ? [{ name: decode(request.file), group: '' }] : [];
+  const files = request.files as Express.Multer.File[] | Record<string, Express.Multer.File[]> | undefined;
+  if (Array.isArray(files)) list.push(...files.map((file) => ({ name: decode(file), group: '' })));
+  else if (files) for (const [group, items] of Object.entries(files)) list.push(...(items || []).map((file) => ({ name: decode(file), group })));
+  return list;
+}
+
+const fileNames = (request: AuthRequest) => preview(uploads(request).map((file) => file.name), 8);
 const count = (value: unknown) => (Array.isArray(value) ? value.length : 0);
 
+/** "12 tệp (10 .xml, 1 .json, 1 .xlsx)". */
+function fileStats(request: AuthRequest) {
+  const files = uploads(request);
+  const byExt = new Map<string, number>();
+  for (const { name } of files) {
+    const ext = path.extname(name).toLowerCase() || '(không đuôi)';
+    byExt.set(ext, (byExt.get(ext) || 0) + 1);
+  }
+  const groups = [...new Set(files.map((file) => UPLOAD_GROUPS[file.group] ?? file.group).filter(Boolean))];
+  return `${files.length} tệp (${[...byExt].map(([ext, n]) => `${n} ${ext}`).join(', ')})${groups.length ? ` · ô ${groups.join(', ')}` : ''}`;
+}
+
+function exportSummary(kind: string, body: Body, download: string) {
+  const file = download || EXPORT_LABELS[kind] || kind;
+  const rows = count(body?.rows);
+  if (kind === 'new-objects') return `Xuất file ${file} (${count(body?.objects)} đối tượng)`;
+  if (kind === 'statement') {
+    const report = body as { accountNumber?: string; periodFrom?: string; periodTo?: string; transactions?: unknown[] } | undefined;
+    return `Xuất file ${file} (${count(report?.transactions)} giao dịch, TK ${report?.accountNumber || '?'}, kỳ ${report?.periodFrom || '?'} – ${report?.periodTo || '?'})`;
+  }
+  if (kind === 'all') {
+    const bundle = body as { statement?: { transactions?: unknown[] }; receipts?: unknown[]; payments?: unknown[]; cashReceipts?: unknown[]; cashPayments?: unknown[]; newObjects?: unknown[] } | undefined;
+    const parts = [
+      bundle?.statement && `sao kê chi tiết ${count(bundle.statement.transactions)} giao dịch`,
+      count(bundle?.receipts) && `phiếu thu tiền gửi ${count(bundle?.receipts)} dòng`,
+      count(bundle?.payments) && `phiếu chi tiền gửi ${count(bundle?.payments)} dòng`,
+      count(bundle?.cashReceipts) && `phiếu thu tiền mặt ${count(bundle?.cashReceipts)} dòng`,
+      count(bundle?.cashPayments) && `phiếu chi tiền mặt ${count(bundle?.cashPayments)} dòng`,
+      count(bundle?.newObjects) && `đối tượng mới ${count(bundle?.newObjects)}`,
+    ].filter(Boolean);
+    return `Xuất file ${file} gồm: ${parts.join(', ') || '(trống)'}`;
+  }
+  return `Xuất file ${file} (${rows} dòng)`;
+}
+
 /** Mô tả thao tác theo method + đường dẫn route. Trả null = không ghi (vd GET). Không bao giờ đọc mật khẩu / token. */
-function describe(method: string, path: string, request: AuthRequest, body: Body, result: unknown): Described | null {
+export function describe(method: string, routePath: string, request: AuthRequest, body: Body, result: unknown, context: Context): Described | null {
   const params = Object.fromEntries(
     Object.entries(request.params || {}).map(([key, value]) => [key, Array.isArray(value) ? value.join('/') : String(value)]),
   ) as Record<string, string>;
-  const route = `${method} ${path.replace(/^\/api/, '')}`;
+  const route = `${method} ${routePath.replace(/^\/api/, '')}`;
   const company = { entityType: 'company', entityId: params.id };
+  const { before, after, download } = context;
   const resultUser = result as Partial<UserView> | undefined;
   switch (route) {
     case 'POST /auth/login': return { action: 'auth.login', summary: `Đăng nhập (${String(body?.email || '')})` };
@@ -61,74 +119,137 @@ function describe(method: string, path: string, request: AuthRequest, body: Body
     case 'POST /invoices/extract': return { action: 'invoice.extract', summary: `Đọc hóa đơn: ${fileNames(request)}` };
 
     case 'POST /companies': return { action: 'company.create', summary: `Tạo công ty "${String(body?.name || '')}"`, entityType: 'company', entityId: (result as { id?: string })?.id };
-    case 'PATCH /companies/:id': return { action: 'company.rename', summary: `Đổi tên công ty thành "${String(body?.name || '')}"`, ...company };
-    case 'POST /companies/:id/catalog/:kind': return { action: 'company.catalog', summary: `Nhập danh mục ${CATALOG_LABELS[params.kind] || params.kind}: ${fileNames(request)}`, ...company };
-    case 'POST /companies/:id/bank-accounts': return { action: 'company.bank_accounts', summary: `Nhập danh sách tài khoản ngân hàng: ${fileNames(request)}`, ...company };
-    case 'POST /companies/:id/ledger/:kind': return { action: 'company.ledger', summary: `Nhập sổ ${params.kind === 'sales' ? 'bán hàng' : 'mua hàng'}: ${fileNames(request)}`, ...company };
-    case 'POST /companies/:id/objects': return { action: 'company.objects', summary: `Thêm ${count(body?.objects)} đối tượng mới vào danh mục`, ...company };
-    case 'PUT /companies/:id/rules': return { action: 'company.rules', summary: `Lưu quy tắc hạch toán (${count(body?.rules)} quy tắc)`, ...company };
-    case 'PUT /companies/:id/settings': return { action: 'company.settings', summary: 'Lưu cài đặt công ty', ...company };
-    case 'PUT /companies/:id/aliases': return { action: 'company.aliases', summary: `Lưu bảng viết tắt (${count(body?.aliases)} dòng)`, ...company };
-    case 'PUT /companies/:id/preferred-codes': return { action: 'company.preferred_code', summary: `Ghi nhớ mã đối tượng ${String(body?.code || '(bỏ)')}`, ...company };
-    case 'POST /companies/rules/import': return { action: 'company.rules_import', summary: `Đọc quy tắc từ Excel: ${fileNames(request)}` };
-    case 'POST /companies/rules/export': return { action: 'company.rules_export', summary: 'Xuất quy tắc ra Excel' };
+    case 'PATCH /companies/:id': return { action: 'company.rename', summary: `Đổi tên công ty "${before?.name || '?'}" → "${String(body?.name || '')}"`, ...company };
+    case 'POST /companies/:id/catalog/:kind': {
+      const key = params.kind as 'customers' | 'suppliers' | 'employees';
+      const label = CATALOG_LABELS[params.kind] || params.kind;
+      return { action: 'company.catalog', summary: `Nhập danh mục ${label} từ file ${fileNames(request)}${after ? `: ${countChange(before?.[key], after[key], label)}` : ''}`, ...company };
+    }
+    case 'POST /companies/:id/bank-accounts':
+      return { action: 'company.bank_accounts', summary: `Nhập danh sách tài khoản ngân hàng từ file ${fileNames(request)}${after ? `: ${countChange(before?.bankAccounts, after.bankAccounts, 'tài khoản')}` : ''}`, ...company };
+    case 'POST /companies/:id/ledger/:kind': {
+      const sales = params.kind === 'sales';
+      const rows = after ? `: ${countChange(sales ? before?.sales : before?.purchases, sales ? after.sales : after.purchases, 'dòng')}` : '';
+      return { action: 'company.ledger', summary: `Nhập sổ ${sales ? 'bán hàng' : 'mua hàng'} từ file ${fileNames(request)}${rows}`, ...company };
+    }
+    case 'POST /companies/:id/objects': {
+      const names = ((body?.objects as { code?: string; name?: string }[]) || []).map((item) => `${item.code || ''} ${item.name || ''}`.trim());
+      return { action: 'company.objects', summary: `Thêm ${names.length} đối tượng mới vào danh mục: ${preview(names)}`, ...company };
+    }
+    case 'PUT /companies/:id/rules':
+      return { action: 'company.rules', summary: `Lưu quy tắc hạch toán — ${after ? diffById(before?.rules, after.rules, ruleLabel) : '?'} (tổng ${count(after?.rules ?? body?.rules)} quy tắc)`, ...company };
+    case 'PUT /companies/:id/settings':
+      return { action: 'company.settings', summary: `Lưu cài đặt công ty — ${after ? diffSettings(before?.settings, after.settings) : '?'}`, ...company };
+    case 'PUT /companies/:id/aliases':
+      return { action: 'company.aliases', summary: `Lưu bảng viết tắt — ${after ? diffById(before?.aliases, after.aliases, aliasLabel) : '?'} (tổng ${count(after?.aliases ?? body?.aliases)} dòng)`, ...company };
+    case 'PUT /companies/:id/preferred-codes':
+      return { action: 'company.preferred_code', summary: body?.code ? `Ghi nhớ mã đối tượng ${String(body.code)} cho tên "${String(body?.nameKey || '')}"` : `Bỏ mã đã nhớ cho tên "${String(body?.nameKey || '')}"`, ...company };
+    case 'POST /companies/rules/import': return { action: 'company.rules_import', summary: `Đọc quy tắc từ file ${fileNames(request)} (${count((result as { rules?: unknown[] })?.rules)} quy tắc, chưa lưu)` };
+    case 'POST /companies/rules/export': return { action: 'company.rules_export', summary: `Xuất file ${download || 'Quy_tac_hach_toan.xlsx'} (${count(body?.rules)} quy tắc)` };
 
     case 'POST /export/:kind':
-      return { action: `export.${params.kind}`, summary: `Xuất file ${EXPORT_LABELS[params.kind] || params.kind}` };
+    case 'POST /export/receipts':
+    case 'POST /export/payments':
+    case 'POST /export/cash-receipts':
+    case 'POST /export/cash-payments':
+    case 'POST /export/new-objects':
+    case 'POST /export/statement':
+    case 'POST /export/all': {
+      const kind = params.kind || routePath.split('/').pop() || '';
+      return { action: `export.${kind}`, summary: exportSummary(kind, body, download) };
+    }
+
+    case 'POST /tax-portal/login': return { action: 'taxportal.login', summary: `Đăng nhập cổng hóa đơn điện tử (MST ${String(body?.username || '?')})` };
+    case 'POST /tax-portal/logout': return { action: 'taxportal.logout', summary: 'Đăng xuất cổng hóa đơn điện tử' };
+    case 'POST /tax-portal/sync': {
+      const kinds = ((body?.kinds as string[]) || []).map((kind) => INVOICE_KINDS[kind] || kind).join(', ') || '?';
+      return { action: 'taxportal.sync', summary: `Đồng bộ hóa đơn ${kinds} từ ${String(body?.from || '?')} đến ${String(body?.to || '?')}` };
+    }
+    case 'POST /tax-portal/sync/:id/cancel': return { action: 'taxportal.cancel', summary: 'Hủy đồng bộ hóa đơn' };
+    case 'POST /tax-portal/import': return { action: 'taxportal.import', summary: `Nhập hóa đơn tải từ cổng thuế: ${fileStats(request)} — ${fileNames(request)}` };
+    case 'POST /tax-portal/sync/:id/purchase-voucher': return { action: 'taxportal.purchase_voucher', summary: `Xuất file ${download || 'Mua_hang_trong_nuoc.xlsx'} (chứng từ mua hàng)` };
+    case 'POST /tax-portal/pdf-zip': return { action: 'taxportal.pdf_zip', summary: `Tải gói PDF hóa đơn gốc ${download || 'Hoa_don_PDF_goc.zip'} (${uploads(request).length} tệp PDF)` };
+
+    // Không ghi tên / số CCCD vào nhật ký: chỉ số ảnh, số người.
+    case 'POST /labor/read': return { action: 'labor.read', summary: `Đọc ảnh CCCD bằng AI: ${uploads(request).length} ảnh` };
+    case 'POST /labor/export': return { action: 'labor.export', summary: `Xuất file ${download || 'THONG_TIN_NGUOI_LAO_DONG.xlsx'} (${count(body?.rows)} người lao động)` };
 
     case 'POST /sessions': return { action: 'session.create', summary: `Tạo phiên làm việc "${String(body?.name || '')}"`, entityType: 'session', entityId: (result as { id?: string })?.id };
     case 'PUT /sessions/:id': return { action: 'session.save', summary: `Lưu phiên làm việc "${String(body?.name || '')}"`, entityType: 'session', entityId: params.id, coalesce: true };
     case 'DELETE /sessions/:id': return { action: 'session.delete', summary: 'Xóa phiên làm việc', entityType: 'session', entityId: params.id };
+
+    case 'PUT /features/:id': return { action: 'feature.visibility', summary: `${body?.visible ? 'Hiện' : 'Ẩn'} card "${FEATURE_LABELS[params.id] || params.id}" trên trang chủ`, entityType: 'feature', entityId: params.id };
 
     case 'POST /keys': return { action: 'key.add', summary: 'Thêm API key Gemini', entityType: 'key' };
     case 'PATCH /keys/:id': return { action: 'key.update', summary: `Sửa API key #${params.id}${body?.status ? ` (${body.status})` : ''}`, entityType: 'key', entityId: params.id };
     case 'DELETE /keys/:id': return { action: 'key.delete', summary: `Xóa API key #${params.id}`, entityType: 'key', entityId: params.id };
   }
   if (method === 'GET') return null;
-  return { action: 'other', summary: route };
+  return { action: 'other', summary: `Thao tác khác: ${route}` };
 }
+
+/** Thao tác sửa một công ty: đọc tệp công ty trước và sau để ghi rõ thêm / sửa / xóa gì. */
+const COMPANY_CHANGE = /^\/api\/companies\/:id(\/|$)/;
 
 /** Ghi nhật ký mọi thao tác thay đổi dữ liệu (thành công lẫn thất bại), kèm người làm, IP, đối tượng. */
 @Injectable()
 export class AuditInterceptor implements NestInterceptor {
-  constructor(private readonly audit: AuditService) {}
+  private readonly dataDir: string;
+
+  constructor(
+    private readonly audit: AuditService,
+    config: ConfigService,
+  ) {
+    this.dataDir = path.resolve(config.get<string>('DATA_DIR') || 'data');
+  }
 
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
     if (context.getType() !== 'http') return next.handle();
     const request = context.switchToHttp().getRequest<AuthRequest>();
+    const response = context.switchToHttp().getResponse<Response>();
     const method = request.method.toUpperCase();
     // Chỉ ghi thao tác thay đổi dữ liệu và xuất file; bỏ GET (xem, thăm dò tiến độ bóc tách…).
     if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return next.handle();
-    const path = (request.route?.path as string | undefined) || request.path;
+    const routePath = (request.route?.path as string | undefined) || request.path;
     const body = request.body as Body;
+    const companyId = COMPANY_CHANGE.test(routePath) ? String(request.params?.id || '') : '';
 
-    const write = (success: boolean, result: unknown, error?: string) => {
-      const described = describe(method, path, request, body, result);
-      if (!described) return;
-      // Đăng nhập / đăng ký: chưa có request.user, lấy người dùng từ kết quả trả về.
-      const user = request.user || (success ? (result as UserView | undefined) : undefined);
-      void this.audit.record(
-        {
-          userId: user?.id ?? null,
-          userEmail: user?.email ?? (typeof body?.email === 'string' ? body.email.toLowerCase() : null),
-          action: described.action,
-          summary: success ? described.summary : `${described.summary} — THẤT BẠI: ${error || 'lỗi'}`,
-          entityType: described.entityType ?? null,
-          entityId: described.entityId ?? null,
-          ip: request.ip || null,
-          success,
-        },
-        { coalesce: success && described.coalesce },
-      );
+    const write = async (success: boolean, result: unknown, before: CompanySnapshot | null, error?: string) => {
+      try {
+        const after = success && companyId ? await readCompany(this.dataDir, companyId) : null;
+        const disposition = String(response.getHeader('Content-Disposition') || '');
+        const download = decodeURIComponent(/filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1] || '') || /filename="([^"]+)"/i.exec(disposition)?.[1] || '';
+        const described = describe(method, routePath, request, body, result, { before, after, download });
+        if (!described) return;
+        // Đăng nhập / đăng ký: chưa có request.user, lấy người dùng từ kết quả trả về.
+        const user = request.user || (success ? (result as UserView | undefined) : undefined);
+        await this.audit.record(
+          {
+            userId: user?.id ?? null,
+            userEmail: user?.email ?? (typeof body?.email === 'string' ? body.email.toLowerCase() : null),
+            action: described.action,
+            summary: success ? described.summary : `${described.summary} — THẤT BẠI: ${error || 'lỗi'}`,
+            entityType: described.entityType ?? null,
+            entityId: described.entityId ?? null,
+            ip: request.ip || null,
+            success,
+          },
+          { coalesce: success && described.coalesce },
+        );
+      } catch {
+        // Lỗi ghi nhật ký không làm hỏng thao tác chính.
+      }
     };
 
-    return next.handle().pipe(
-      tap((result) => write(true, result)),
-      catchError((error: unknown) => {
-        const message = error instanceof HttpException || error instanceof Error ? error.message : String(error);
-        write(false, undefined, message.slice(0, 200));
-        return throwError(() => error);
-      }),
-    );
+    const run = (before: CompanySnapshot | null) =>
+      next.handle().pipe(
+        tap((result) => void write(true, result, before)),
+        catchError((error: unknown) => {
+          const message = error instanceof HttpException || error instanceof Error ? error.message : String(error);
+          void write(false, undefined, before, message.slice(0, 200));
+          return throwError(() => error);
+        }),
+      );
+    return companyId ? from(readCompany(this.dataDir, companyId)).pipe(switchMap(run)) : run(null);
   }
 }

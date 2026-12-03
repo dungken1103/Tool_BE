@@ -4,7 +4,7 @@ import { Part, Schema, Type } from '@google/genai';
 import { randomUUID } from 'crypto';
 import { mapWithConcurrency } from '../common/concurrency';
 import { loadUploadedWorkbook } from '../common/excel-file';
-import { parseStatementWorkbook } from './excel-statement';
+import { bankFromFileName, parseStatementWorkbook } from './excel-statement';
 import { mergeStatements } from './merge';
 import { splitPdf } from '../common/pdf';
 import { parseVnDate, toNumberOrNull, toStringOrNull } from '../common/values';
@@ -27,7 +27,8 @@ Tài liệu được gửi là MỘT PHẦN (một vài trang) của bản sao k
 5. Số tiền là số nguyên VND, bỏ dấu phân cách hàng nghìn. Cột không có số thì trả 0. balance chỉ điền khi ô Số dư của chính dòng đó có in số; ô trống trả null.
 6. Không coi dòng tiêu đề cột, số dư đầu kỳ, dòng Tổng số, số dư cuối kỳ là giao dịch.
 7. header: chỉ điền thông tin thực sự xuất hiện trong các trang này (tên ngân hàng, chi nhánh, số tài khoản, tên tài khoản, địa chỉ, CIF, loại tiền, ngày thực hiện/ngày in sao kê, Từ ngày/Đến ngày, số dư đầu kỳ, tổng số ghi nợ, tổng số ghi có, số dư cuối kỳ); không thấy thì trả null.
-8. TUYỆT ĐỐI KHÔNG SUY ĐOÁN. Ký tự hoặc số bị mờ, bị dấu mộc/nếp gấp che: ghi giá trị đọc được tốt nhất VÀ liệt kê tên trường đó trong uncertainFields. Hoàn toàn không đọc được số tiền thì trả null và liệt kê trong uncertainFields.`;
+8. TUYỆT ĐỐI KHÔNG SUY ĐOÁN. Ký tự hoặc số bị mờ, bị dấu mộc/nếp gấp che: ghi giá trị đọc được tốt nhất VÀ liệt kê tên trường đó trong uncertainFields. Hoàn toàn không đọc được số tiền thì trả null và liệt kê trong uncertainFields.
+9. counterAccount / counterName: CHỈ điền khi bản sao kê có cột (hoặc dòng ghi rõ) "Số tài khoản đối ứng / Tài khoản người chuyển / thụ hưởng" và "Tên tài khoản đối ứng / Tên người chuyển / thụ hưởng" của BÊN KIA cho giao dịch đó. Không có cột / ô trống thì trả null. KHÔNG lấy từ diễn giải, KHÔNG lấy số chứng từ / số giao dịch, KHÔNG lấy số tài khoản của chính chủ tài khoản ở đầu trang. Đọc không chắc thì liệt kê tên trường trong uncertainFields.`;
 
 const nullableString = (description: string): Schema => ({ type: Type.STRING, nullable: true, description });
 const nullableNumber = (description: string): Schema => ({ type: Type.NUMBER, nullable: true, description });
@@ -70,6 +71,8 @@ const RESPONSE_SCHEMA: Schema = {
           debitAmount: nullableNumber('Số tiền ghi nợ (tiền ra), không có trả 0'),
           creditAmount: nullableNumber('Số tiền ghi có (tiền vào), không có trả 0'),
           balance: nullableNumber('Số dư in trên dòng này, ô trống trả null'),
+          counterAccount: nullableString('Số tài khoản ngân hàng của BÊN KIA (cột Số tài khoản đối ứng) nếu bản in có; không có trả null'),
+          counterName: nullableString('Tên tài khoản của BÊN KIA (cột Tên tài khoản đối ứng) nếu bản in có; không có trả null'),
           uncertainFields: {
             type: Type.ARRAY,
             items: { type: Type.STRING },
@@ -110,10 +113,18 @@ const LEADING_HEADER_FIELDS: (keyof StatementHeader)[] = [
 ];
 
 const UNCERTAIN_FIELD_NAMES = new Set([
-  'transactionDate', 'documentNo', 'description', 'debitAmount', 'creditAmount', 'balance',
+  'transactionDate', 'documentNo', 'description', 'debitAmount', 'creditAmount', 'balance', 'counterAccount', 'counterName',
 ]);
 
 const JOB_TTL_MS = 60 * 60 * 1000;
+
+/** Số / tên tài khoản đối ứng (bên kia) từ Excel hoặc AI; rỗng / "null" thì bỏ. */
+function counterOf(raw: { counterAccount?: unknown; counterName?: unknown }): { counterAccount?: string; counterName?: string } {
+  const text = (value: unknown) => { const t = String(value ?? '').replace(/\s+/g, ' ').trim(); return t && !/^(null|undefined|-+)$/i.test(t) ? t : ''; };
+  const account = text(raw.counterAccount).replace(/\s+/g, '');
+  const name = text(raw.counterName);
+  return { ...(account ? { counterAccount: account } : {}), ...(name ? { counterName: name } : {}) };
+}
 
 interface ChunkResponse {
   header?: Partial<Record<keyof StatementHeader, unknown>>;
@@ -125,6 +136,8 @@ interface ChunkResponse {
     debitAmount?: unknown;
     creditAmount?: unknown;
     balance?: unknown;
+    counterAccount?: unknown;
+    counterName?: unknown;
     uncertainFields?: string[];
   }[];
 }
@@ -179,6 +192,7 @@ export class StatementService {
             `Không nhận ra bảng giao dịch trong tệp Excel "${file.originalname}": cần dòng tiêu đề có cột Ngày, Diễn giải và Ghi nợ / Ghi có (hoặc Số tiền).`,
           );
         }
+        parsed.header.bankName ||= bankFromFileName(file.originalname);
         const item: WorkItem = { fileIndex, fileHash: hash, startPage: 1, endPage: 1, mimeType: file.mimetype, data: file.buffer };
         workItems.push(item);
         direct.set(item, parsed as ChunkResponse);
@@ -323,6 +337,8 @@ export class StatementService {
           pageNumber,
           sourceFileIndex: item.fileIndex,
           uncertainFields: (raw.uncertainFields || []).filter((field) => UNCERTAIN_FIELD_NAMES.has(field)),
+          // Tài khoản / tên của BÊN KIA (nếu sao kê có cột đối ứng) — trống thì bỏ, dòng đó dùng cách cũ.
+          ...counterOf(raw),
         });
       }
     }

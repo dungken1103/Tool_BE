@@ -9,8 +9,17 @@ const OLE_SIGNATURE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe
 /** .xlsx là tệp zip: bắt đầu bằng "PK". */
 const ZIP_SIGNATURE = Buffer.from([0x50, 0x4b]);
 
+/**
+ * Một số ngân hàng (vd Vietcombank) xuất "tệp .xls" thực chất là trang HTML chứa bảng. Excel vẫn mở được nên nhận luôn:
+ * bắt đầu bằng thẻ HTML (có thể có BOM / dòng trống) và có <table>.
+ */
+function htmlText(buffer: Buffer): string | null {
+  const text = buffer.toString('utf8').replace(/^﻿/, '').trimStart();
+  return /^<(!doctype html|\?xml|html|head|meta|table|style|body)\b/i.test(text) && /<table\b/i.test(text) ? text : null;
+}
+
 interface SheetJs {
-  read(data: Buffer, options: { type: 'buffer'; cellDates?: boolean }): unknown;
+  read(data: Buffer | string, options: { type: 'buffer' | 'string'; cellDates?: boolean; raw?: boolean }): unknown;
   write(workbook: unknown, options: { type: 'buffer'; bookType: 'xlsx' }): Buffer;
 }
 
@@ -35,12 +44,17 @@ export async function loadUploadedWorkbook(file: Express.Multer.File) {
   const buffer = file.buffer;
   const isXls = buffer.subarray(0, OLE_SIGNATURE.length).equals(OLE_SIGNATURE);
   const isXlsx = buffer.subarray(0, ZIP_SIGNATURE.length).equals(ZIP_SIGNATURE);
-  if (!isXls && !isXlsx) {
+  const html = !isXls && !isXlsx ? htmlText(buffer) : null;
+  if (!isXls && !isXlsx && !html) {
     throw new BadRequestException(`Tệp "${name}" không phải tệp Excel (.xlsx / .xls).`);
   }
 
   let xlsxBuffer = buffer;
-  if (isXls) {
+  if (html) {
+    const sheetJs = loadSheetJs();
+    // raw: giữ nguyên chữ ("2026-12-01", "3,370,000.00") — SheetJS tự đoán ngày / số của HTML theo kiểu Mỹ dễ sai.
+    xlsxBuffer = sheetJs.write(sheetJs.read(html, { type: 'string', raw: true }), { type: 'buffer', bookType: 'xlsx' });
+  } else if (isXls) {
     const sheetJs = loadSheetJs();
     try {
       xlsxBuffer = sheetJs.write(sheetJs.read(buffer, { type: 'buffer', cellDates: true }), { type: 'buffer', bookType: 'xlsx' });
