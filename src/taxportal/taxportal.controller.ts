@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query, Res, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Param, Post, Query, Res, UploadedFiles, UseInterceptors } from '@nestjs/common';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { memoryStorage } from 'multer';
@@ -7,7 +7,9 @@ import { CurrentUser } from '../auth/auth.guard';
 import { UserView } from '../auth/auth.types';
 import { InvoiceKind, TaxPortalService } from './taxportal.service';
 import { ExportService } from '../export/export.service';
-import { PurchaseOptions, purchaseRows } from './purchase-voucher';
+import { formatOf } from '../export/voucher-templates';
+import { NO_STOCK, PurchaseOptions, STOCK, purchaseRows } from './purchase-voucher';
+import { SalesOptions, salesRows } from './sales-voucher';
 
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
@@ -69,13 +71,68 @@ export class TaxPortalController {
     return this.portal.cancel(user.id, id);
   }
 
-  /** File chi tiết theo mẫu mua_chi_tiet / ban_chi_tiet (49 cột). */
-  /** Chứng từ mua hàng trong nước (mẫu ASP) từ hóa đơn mua vào của lần lấy này. */
+  /**
+   * File chi tiết theo mẫu mua_chi_tiet / ban_chi_tiet (49 cột).
+   * Chứng từ mua hàng trong nước (ASP / AMIS / SME) từ hóa đơn mua vào của lần lấy này.
+   * MISA SME bắt buộc 2 file riêng (nhập kho / không qua kho) nên trả về .zip; ASP, AMIS trả .xlsx như cũ.
+   */
   @Post('sync/:id/purchase-voucher')
-  async purchaseVoucher(@CurrentUser() user: UserView, @Param('id') id: string, @Body() body: PurchaseOptions, @Res() response: Response) {
+  async purchaseVoucher(@CurrentUser() user: UserView, @Param('id') id: string, @Body() body: PurchaseOptions & { format?: string }, @Res() response: Response) {
     const job = this.portal.getJob(user.id, id, true) as { invoices?: Parameters<typeof purchaseRows>[0] };
-    const buffer = await this.exports.purchaseVoucher(purchaseRows(job.invoices || [], body || {}));
-    response.set({ 'Content-Type': XLSX_MIME, 'Content-Disposition': 'attachment; filename="Mua_hang_trong_nuoc.xlsx"', 'Content-Length': buffer.length });
+    const format = formatOf(body?.format);
+    const rows = purchaseRows(job.invoices || [], body || {});
+
+    if (format === 'SME') {
+      const stockRows = rows.filter((row) => row.purchaseType === STOCK);
+      const noStockRows = rows.filter((row) => row.purchaseType === NO_STOCK);
+      const { stock, noStock } = await this.exports.purchaseVoucherSME(stockRows, noStockRows);
+      if (!stock && !noStock) throw new BadRequestException('Không có dòng dữ liệu để xuất.');
+      const zip = new JSZip();
+      if (stock) zip.file('Mua_hang_qua_kho_SME.xlsx', stock);
+      if (noStock) zip.file('Mua_hang_khong_qua_kho_SME.xlsx', noStock);
+      const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+      response.set({ 'Content-Type': 'application/zip', 'Content-Disposition': 'attachment; filename="Mua_hang_trong_nuoc_SME.zip"', 'Content-Length': buffer.length });
+      return response.end(buffer);
+    }
+
+    const buffer = await this.exports.purchaseVoucher(rows, format);
+    const fileName = format === 'AMIS' ? 'Mua_hang_trong_nuoc_AMIS.xlsx' : 'Mua_hang_trong_nuoc.xlsx';
+    response.set({ 'Content-Type': XLSX_MIME, 'Content-Disposition': `attachment; filename="${fileName}"`, 'Content-Length': buffer.length });
+    response.end(buffer);
+  }
+
+  /** Dòng chứng từ mua hàng dạng JSON để web hiển thị, cho sửa rồi mới xuất file (POST /export/purchase-voucher...). */
+  @Post('sync/:id/purchase-rows')
+  purchaseRowsJson(@CurrentUser() user: UserView, @Param('id') id: string, @Body() body: PurchaseOptions) {
+    const job = this.portal.getJob(user.id, id, true) as { invoices?: Parameters<typeof purchaseRows>[0] };
+    return { rows: purchaseRows(job.invoices || [], body || {}) };
+  }
+
+  /** Chứng từ bán hàng đa tiền tệ (mẫu MISA AMIS) từ hóa đơn bán ra của lần lấy này. */
+  @Post('sync/:id/sales-voucher')
+  async salesVoucher(@CurrentUser() user: UserView, @Param('id') id: string, @Body() body: SalesOptions, @Res() response: Response) {
+    const job = this.portal.getJob(user.id, id, true) as { invoices?: Parameters<typeof salesRows>[0] };
+    const buffer = await this.exports.salesVoucher(salesRows(job.invoices || [], body || {}));
+    response.set({ 'Content-Type': XLSX_MIME, 'Content-Disposition': 'attachment; filename="Ban_hang_da_tien_te.xlsx"', 'Content-Length': buffer.length });
+    response.end(buffer);
+  }
+
+  /** Dòng chứng từ bán hàng dạng JSON để web hiển thị, cho sửa rồi mới xuất file (POST /export/sales-voucher). */
+  @Post('sync/:id/sales-rows')
+  salesRowsJson(@CurrentUser() user: UserView, @Param('id') id: string, @Body() body: SalesOptions) {
+    const job = this.portal.getJob(user.id, id, true) as { invoices?: Parameters<typeof salesRows>[0] };
+    return { rows: salesRows(job.invoices || [], body || {}) };
+  }
+
+  /** File 2 trang đúng bảng kết quả trên web (Tổng hợp theo hóa đơn, Chi tiết theo dòng hàng), mua và bán chung một file. */
+  @Get('sync/:id/overview')
+  async overview(@CurrentUser() user: UserView, @Param('id') id: string, @Res() response: Response, @Query('sheet') sheet?: string) {
+    const { buffer, filename } = await this.portal.excelOverview(user.id, id, sheet === 'summary' || sheet === 'detail' ? sheet : undefined);
+    response.set({
+      'Content-Type': XLSX_MIME,
+      'Content-Disposition': `attachment; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+      'Content-Length': buffer.length,
+    });
     response.end(buffer);
   }
 

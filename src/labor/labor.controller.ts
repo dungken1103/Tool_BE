@@ -1,8 +1,11 @@
-import { BadRequestException, Body, Controller, Post, Res, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Param, ParseIntPipe, Post, Res, UploadedFiles, UseInterceptors } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { memoryStorage } from 'multer';
+import { AdminOnly, CurrentUser } from '../auth/auth.guard';
+import type { UserView } from '../auth/auth.types';
 import { LaborRow, LaborService } from './labor.service';
+import { SurnamesService } from './surnames.service';
 
 /** Số ảnh tối đa mỗi lần gọi AI: web tự chia lô (ảnh CCCD nhỏ, gộp nhiều ảnh một lần đỡ tốn lượt gọi). */
 const MAX_IMAGES = 10;
@@ -10,7 +13,26 @@ const MAX_IMAGES = 10;
 /** Thông tin người lao động từ ảnh CCCD / căn cước / CMND (thử nghiệm). Ảnh chỉ nằm trong bộ nhớ để gửi AI, không lưu. */
 @Controller('labor')
 export class LaborController {
-  constructor(private readonly labor: LaborService) {}
+  constructor(private readonly labor: LaborService, private readonly surnames: SurnamesService) {}
+
+  /** Bảng họ dùng để gợi ý khi kiểm tra họ tên: ai dùng thẻ này cũng xem được. */
+  @Get('surnames')
+  listSurnames() {
+    return this.surnames.list();
+  }
+
+  /** Người dùng bấm "Giữ họ này" hoặc admin thêm tay: tự thêm vào bảng (đã có thì giữ nguyên). */
+  @Post('surnames')
+  addSurname(@Body() body: { name?: string }, @CurrentUser() user: UserView) {
+    return this.surnames.add(body?.name, user.role === 'ADMIN' ? 'admin' : 'user', user.name || user.email);
+  }
+
+  @AdminOnly()
+  @Delete('surnames/:id')
+  async removeSurname(@Param('id', ParseIntPipe) id: number) {
+    await this.surnames.remove(id);
+    return this.surnames.list();
+  }
 
   @Post('read')
   @UseInterceptors(FilesInterceptor('files', MAX_IMAGES, { storage: memoryStorage(), limits: { fileSize: 15 * 1024 * 1024, files: MAX_IMAGES } }))

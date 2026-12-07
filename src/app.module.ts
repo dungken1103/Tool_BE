@@ -9,6 +9,7 @@ import { FeaturesModule } from './features/features.module';
 import { GeminiModule } from './gemini/gemini.module';
 import { InvoiceModule } from './invoice/invoice.module';
 import { KeysModule } from './keys/keys.module';
+import { InvoiceSessionsModule } from './invoice-sessions/invoice-sessions.module';
 import { LaborModule } from './labor/labor.module';
 import { SessionsModule } from './sessions/sessions.module';
 import { StatementModule } from './statement/statement.module';
@@ -30,6 +31,7 @@ import { TaxPortalModule } from './taxportal/taxportal.module';
     TaxPortalModule,
     FeaturesModule,
     LaborModule,
+    InvoiceSessionsModule,
   ],
 })
 export class AppModule {}

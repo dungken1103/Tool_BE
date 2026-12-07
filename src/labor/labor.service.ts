@@ -2,6 +2,7 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { Schema, Type } from '@google/genai';
 import ExcelJS from 'exceljs';
 import { GeminiService } from '../gemini/gemini.service';
+import { parseMrz, sameName } from './mrz';
 
 /** Một ảnh giấy tờ đọc được (một mặt của CCCD / căn cước / CMND). Ảnh không được lưu trên máy chủ. */
 export interface IdCardSide {
@@ -17,6 +18,10 @@ export interface IdCardSide {
   issueDate: string | null;
   issuer: string | null;
   uncertainFields: string[];
+  /** Họ tên không dấu trong dải máy đọc mặt sau (để đối chiếu với họ tên mặt trước). */
+  mrzName: string | null;
+  /** Điều cần người dùng chú ý, do tool tự kiểm tra (vd số không qua kiểm tra dải máy đọc). */
+  notes: string[];
 }
 
 export interface LaborRow {
@@ -47,6 +52,9 @@ const RESPONSE_SCHEMA: Schema = {
           issueDate: nullable('Ngày cấp dd/mm/yyyy.'),
           issuer: nullable('Nơi cấp: tên cơ quan cấp.'),
           uncertainFields: { type: Type.ARRAY, items: { type: Type.STRING } },
+          mrz1: nullable('Dòng 1 của dải ký tự máy đọc ở mặt sau (bắt đầu bằng IDVNM), chép nguyên từng ký tự kể cả dấu "<".'),
+          mrz2: nullable('Dòng 2 của dải máy đọc (ngày sinh, giới tính, ngày hết hạn, VNM…), chép nguyên văn.'),
+          mrz3: nullable('Dòng 3 của dải máy đọc (họ tên không dấu, ngăn cách bằng "<"), chép nguyên văn.'),
         },
         required: ['index', 'kind', 'uncertainFields'],
       },
@@ -62,10 +70,12 @@ kind: FRONT = chỉ có mặt có ảnh chân dung; BACK = chỉ có mặt sau (
 
 Quy tắc:
 1. Chỉ chép những gì THẬT SỰ in trên ảnh đó. Không suy đoán, không bịa. Không thấy thì để null.
-2. idNumber: chỉ chữ số. Mặt sau CCCD có dải máy đọc: dòng 1 "IDVNM" + 9 số + 1 số kiểm tra + 12 số định danh → lấy 12 số cuối của phần số đó (vd IDVNM0990000010001099000001 → 001099000001).
+2. idNumber: chỉ chữ số, đọc ở mặt có chân dung (mục "Số" / "Số định danh cá nhân"). Mặt chỉ có mặt sau thì idNumber = null — KHÔNG tự suy số từ dải máy đọc.
+   Mặt sau có dải ký tự máy đọc (3 dòng chữ in đậm kiểu máy, có nhiều dấu "<"): chép nguyên văn từng dòng vào mrz1, mrz2, mrz3, từng ký tự một, giữ đủ dấu "<", không sửa, không đoán, không bỏ ký tự. Không có dải này thì để null cả ba. Ảnh có thể chụp xoay ngang / ngược: xoay lại trong đầu rồi đọc từ trái sang phải.
 3. Ngày: dd/mm/yyyy, đủ 2 chữ số ngày / tháng.
 4. fullName: lấy ở mặt trước (có dấu). Mặt sau chỉ có tên không dấu trong dải máy đọc thì để null.
    Đọc từng chữ cái, không bỏ sót chữ: mỗi tiếng phải là một tiếng Việt có thật (vd "TUYẾN", "NGUYỄN", "QUYỀN" — không phải "TUẾN", "NGUỄN"). Chữ mờ không chắc thì ghi fullName vào uncertainFields.
+   Không lấy tên người ký in dưới chữ ký / con dấu ở mặt sau (tên Cục trưởng) làm họ tên của chủ thẻ.
 5. address: "Nơi thường trú" (CCCD), "Nơi cư trú" (thẻ Căn cước 2024, in ở mặt sau), "Nơi ĐKHK thường trú" (CMND). Chép nguyên văn, giữ dấu phẩy; nối các dòng bằng ", ". Không lấy "Quê quán".
 6. issueDate: "Ngày, tháng, năm" / "Ngày cấp" ở mặt có thông tin cấp. Không nhầm với "Có giá trị đến".
 7. issuer: tên cơ quan cấp in trên thẻ, bỏ chức danh và tên người ký:
@@ -124,10 +134,47 @@ export class LaborService {
         issueDate: normalizeDate(str(raw.issueDate)),
         issuer: str(raw.issuer),
         uncertainFields: Array.isArray(raw.uncertainFields) ? raw.uncertainFields.map(String).filter((field) => FIELDS.has(field)) : [],
+        mrzName: null,
+        notes: [],
       });
+      this.applyMrz(byIndex.get(index)!, [raw.mrz1, raw.mrz2, raw.mrz3]);
     }
     // Ảnh AI bỏ sót → vẫn trả một dòng để giao diện báo "không đọc được".
-    return files.map((_, index) => byIndex.get(index) || { index, kind: 'OTHER', idNumber: null, fullName: null, dateOfBirth: null, address: null, issueDate: null, issuer: null, uncertainFields: [] });
+    return files.map((_, index) => byIndex.get(index) || { index, kind: 'OTHER', idNumber: null, fullName: null, dateOfBirth: null, address: null, issueDate: null, issuer: null, uncertainFields: [], mrzName: null, notes: [] });
+  }
+
+  /**
+   * Dải máy đọc mặt sau là nguồn chắc chắn nhất của số CCCD (có số kiểm tra), ngày sinh và tên không dấu.
+   * Mặt sau KHÔNG BAO GIỜ lấy số từ chỗ khác: dải không qua kiểm tra thì để trống và báo, để người dùng xem lại ảnh.
+   */
+  private applyMrz(side: IdCardSide, lines: unknown[]) {
+    const mrz = parseMrz(lines);
+    const flag = (field: string) => { if (!side.uncertainFields.includes(field)) side.uncertainFields.push(field); };
+    if (side.kind === 'BACK') side.idNumber = null;
+    if (side.kind === 'FRONT' || side.kind === 'OTHER') return;
+    if (mrz.hasId) {
+      if (mrz.idNumber) {
+        if (side.idNumber && side.idNumber !== mrz.idNumber) {
+          side.notes.push(`Số ở mặt trước (${side.idNumber}) khác dải máy đọc (${mrz.idNumber}) — đã lấy theo dải máy đọc`);
+          flag('idNumber');
+        }
+        side.idNumber = mrz.idNumber;
+      } else {
+        side.notes.push('Dải máy đọc không qua kiểm tra số — xem lại ảnh mặt sau');
+        side.idNumber = null;
+        flag('idNumber');
+      }
+    }
+    if (mrz.dateOfBirth && !side.dateOfBirth) side.dateOfBirth = mrz.dateOfBirth;
+    if (mrz.name) {
+      side.mrzName = mrz.name;
+      if (!side.fullName) {
+        side.fullName = mrz.name;
+      } else if (!sameName(side.fullName, mrz.name)) {
+        side.notes.push(`Họ tên khác dải máy đọc (${mrz.name}) — xem lại ảnh`);
+        flag('fullName');
+      }
+    }
   }
 
   /** File "THÔNG TIN NGƯỜI LAO ĐỘNG": STT, HỌ TÊN, CCCD, ĐỊA CHỈ, NGÀY SINH, NƠI CẤP, NGÀY CẤP. */

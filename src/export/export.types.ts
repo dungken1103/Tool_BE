@@ -10,6 +10,14 @@ export interface TemplateColumn {
   value?: CellValue;
 }
 
+/** Cột của bảng tự do (không theo mẫu phần mềm): trình duyệt gửi lên cùng các dòng đang hiện. */
+export interface SheetColumn {
+  key: string;
+  header: string;
+  type?: ColumnType;
+  width?: number;
+}
+
 /** Dòng dữ liệu đã dựng sẵn ở frontend, key theo `TemplateColumn.key`. */
 export type VoucherRow = Record<string, CellValue>;
 

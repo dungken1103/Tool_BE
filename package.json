@@ -8,7 +8,8 @@
     "start:dev": "node ./node_modules/@nestjs/cli/bin/nest.js start --watch",
     "start:prod": "node dist/main",
     "backup": "node scripts/backup.js",
-    "restore": "node scripts/restore.js"
+    "restore": "node scripts/restore.js",
+    "test": "node ./node_modules/typescript/bin/tsc -p tsconfig.build.json && node --test \"test/*.test.mjs\""
   },
   "dependencies": {
     "@google/genai": "^1.11.0",

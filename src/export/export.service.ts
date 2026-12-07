@@ -7,14 +7,18 @@ import {
   CellValue,
   ObjectRow,
   ExportBundle,
+  SheetColumn,
   StatementReport,
   TemplateColumn,
   VoucherRow,
 } from './export.types';
 import { buildStatementReport } from './statement-report';
 import { writeWithArialDefault } from './workbook-text';
-import { PURCHASE_COLUMNS, PURCHASE_FILE, PURCHASE_HEADER_ROW } from './purchase-template';
+import { AMIS_PURCHASE_TEMPLATE, ASP_PURCHASE_TEMPLATE, SME_NO_STOCK_TEMPLATE, SME_STOCK_TEMPLATE } from './purchase-template';
+import { SALES_COLUMNS, SALES_FILE, SALES_HEADER_ROW } from './sales-template';
 import { ExportFormat, VOUCHER_TEMPLATES, VoucherKind, voucherFileName, voucherLabel } from './voucher-templates';
+
+const PURCHASE_TEMPLATES: Partial<Record<ExportFormat, typeof ASP_PURCHASE_TEMPLATE>> = { ASP: ASP_PURCHASE_TEMPLATE, AMIS: AMIS_PURCHASE_TEMPLATE };
 
 const TEMPLATE_DIR = path.resolve(__dirname, '..', '..', 'templates');
 const MONEY_FORMAT = '#,##0';
@@ -30,9 +34,49 @@ export class ExportService {
     return this.fillTemplate(template.file, template.columns, rows, template.extraColumns, template.headerRow);
   }
 
-  /** Chứng từ mua hàng trong nước (mẫu ASP). */
-  purchaseVoucher(rows: VoucherRow[]) {
-    return this.fillTemplate(PURCHASE_FILE, PURCHASE_COLUMNS, rows, [], PURCHASE_HEADER_ROW);
+  /** Chứng từ mua hàng trong nước (ASP / AMIS: một file chung cho cả nhập kho và không qua kho). */
+  purchaseVoucher(rows: VoucherRow[], format: ExportFormat) {
+    const template = PURCHASE_TEMPLATES[format] || ASP_PURCHASE_TEMPLATE;
+    return this.fillTemplate(template.file, template.columns, rows, [], template.headerRow);
+  }
+
+  /** MISA SME bắt buộc 2 file riêng (không qua kho / nhập kho); bỏ qua phía không có dòng nào. */
+  async purchaseVoucherSME(stockRows: VoucherRow[], noStockRows: VoucherRow[]) {
+    return {
+      stock: stockRows.length ? await this.fillTemplate(SME_STOCK_TEMPLATE.file, SME_STOCK_TEMPLATE.columns, stockRows, [], SME_STOCK_TEMPLATE.headerRow) : null,
+      noStock: noStockRows.length ? await this.fillTemplate(SME_NO_STOCK_TEMPLATE.file, SME_NO_STOCK_TEMPLATE.columns, noStockRows, [], SME_NO_STOCK_TEMPLATE.headerRow) : null,
+    };
+  }
+
+  /** Bảng tự do: tiêu đề vàng, đóng băng dòng đầu; dùng cho tab Tổng hợp / Chi tiết (không có mẫu phần mềm). */
+  async rowsSheet(rows: VoucherRow[], columns: SheetColumn[], sheetName = 'Sheet1') {
+    if (!Array.isArray(rows) || !rows.length || !Array.isArray(columns) || !columns.length) {
+      throw new BadRequestException('Không có dòng dữ liệu để xuất.');
+    }
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet(sheetName.slice(0, 31).replace(/[\\/?*[\]:]/g, ' '));
+    sheet.columns = columns.map((column) => ({ width: column.width || 18 }));
+    const head = sheet.getRow(1);
+    columns.forEach((column, index) => {
+      const cell = head.getCell(index + 1);
+      cell.value = column.header;
+      cell.font = { bold: true };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFDE047' } };
+      cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    });
+    rows.forEach((data, rowIndex) => {
+      const row = sheet.getRow(rowIndex + 2);
+      columns.forEach((column, columnIndex) => {
+        this.writeCell(row.getCell(columnIndex + 1), { key: column.key, header: column.header, type: column.type || 'text' }, data[column.key]);
+      });
+    });
+    sheet.views = [{ state: 'frozen', ySplit: 1 }];
+    return writeWithArialDefault(workbook);
+  }
+
+  /** Chứng từ bán hàng đa tiền tệ (mẫu MISA AMIS). */
+  salesVoucher(rows: VoucherRow[]) {
+    return this.fillTemplate(SALES_FILE, SALES_COLUMNS, rows, [], SALES_HEADER_ROW);
   }
 
   /** Điền dữ liệu vào chính file mẫu: giữ phần tiêu đề, xóa dòng ví dụ, ghi ngay dưới dòng tiêu đề cột với định dạng của dòng ví dụ. */

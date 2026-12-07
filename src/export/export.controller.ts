@@ -1,7 +1,8 @@
-import { Body, Controller, Post, Res } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Post, Res } from '@nestjs/common';
 import { Response } from 'express';
+import JSZip from 'jszip';
 import { ExportService } from './export.service';
-import { ExportBundle, ObjectRow, StatementReport, VoucherRow } from './export.types';
+import { ExportBundle, ObjectRow, SheetColumn, StatementReport, VoucherRow } from './export.types';
 import { VoucherKind, formatOf, voucherFileName } from './voucher-templates';
 
 type VoucherBody = { rows: VoucherRow[]; format?: string };
@@ -45,6 +46,37 @@ export class ExportController {
   private async sendVoucher(kind: VoucherKind, body: VoucherBody, response: Response) {
     const format = formatOf(body?.format);
     sendXlsx(response, await this.exportService.voucher(kind, format, body?.rows), voucherFileName(kind, format));
+  }
+
+  /** Chứng từ mua hàng ASP / AMIS từ các dòng người dùng đã xem và sửa trên web (không tính lại từ hóa đơn). */
+  @Post('purchase-voucher')
+  async purchaseVoucher(@Body() body: VoucherBody, @Res() response: Response) {
+    const format = formatOf(body?.format);
+    sendXlsx(response, await this.exportService.purchaseVoucher(body?.rows, format), format === 'AMIS' ? 'Mua_hang_trong_nuoc_AMIS.xlsx' : 'Mua_hang_trong_nuoc.xlsx');
+  }
+
+  /** MISA SME: nhập kho và không qua kho là 2 file riêng, gói trong 1 .zip. */
+  @Post('purchase-voucher-sme')
+  async purchaseVoucherSME(@Body() body: { stockRows?: VoucherRow[]; noStockRows?: VoucherRow[] }, @Res() response: Response) {
+    const { stock, noStock } = await this.exportService.purchaseVoucherSME(body?.stockRows || [], body?.noStockRows || []);
+    if (!stock && !noStock) throw new BadRequestException('Không có dòng dữ liệu để xuất.');
+    const zip = new JSZip();
+    if (stock) zip.file('Mua_hang_qua_kho_SME.xlsx', stock);
+    if (noStock) zip.file('Mua_hang_khong_qua_kho_SME.xlsx', noStock);
+    sendXlsx(response, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }), 'Mua_hang_trong_nuoc_SME.zip', 'application/zip');
+  }
+
+  /** Chứng từ bán hàng đa tiền tệ (AMIS) từ các dòng người dùng đã sửa trên web. */
+  @Post('sales-voucher')
+  async salesVoucher(@Body() body: { rows?: VoucherRow[] }, @Res() response: Response) {
+    sendXlsx(response, await this.exportService.salesVoucher(body?.rows || []), 'Ban_hang_da_tien_te.xlsx');
+  }
+
+  /** Bảng tự do (Tổng hợp / Chi tiết) đúng như đang hiện trên web: cột và dòng do trình duyệt gửi lên. */
+  @Post('rows')
+  async rows(@Body() body: { rows?: VoucherRow[]; columns?: SheetColumn[]; sheetName?: string; fileName?: string }, @Res() response: Response) {
+    const buffer = await this.exportService.rowsSheet(body?.rows || [], body?.columns || [], body?.sheetName);
+    sendXlsx(response, buffer, (body?.fileName || 'Bang.xlsx').replace(/[\\/:*?"<>|]+/g, '_'));
   }
 
   @Post('new-objects')

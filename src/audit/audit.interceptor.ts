@@ -168,15 +168,28 @@ export function describe(method: string, routePath: string, request: AuthRequest
     case 'POST /tax-portal/sync/:id/cancel': return { action: 'taxportal.cancel', summary: 'Hủy đồng bộ hóa đơn' };
     case 'POST /tax-portal/import': return { action: 'taxportal.import', summary: `Nhập hóa đơn tải từ cổng thuế: ${fileStats(request)} — ${fileNames(request)}` };
     case 'POST /tax-portal/sync/:id/purchase-voucher': return { action: 'taxportal.purchase_voucher', summary: `Xuất file ${download || 'Mua_hang_trong_nuoc.xlsx'} (chứng từ mua hàng)` };
+    case 'POST /tax-portal/sync/:id/sales-voucher': return { action: 'taxportal.sales_voucher', summary: `Xuất file ${download || 'Ban_hang_da_tien_te.xlsx'} (chứng từ bán hàng)` };
     case 'POST /tax-portal/pdf-zip': return { action: 'taxportal.pdf_zip', summary: `Tải gói PDF hóa đơn gốc ${download || 'Hoa_don_PDF_goc.zip'} (${uploads(request).length} tệp PDF)` };
 
     // Không ghi tên / số CCCD vào nhật ký: chỉ số ảnh, số người.
     case 'POST /labor/read': return { action: 'labor.read', summary: `Đọc ảnh CCCD bằng AI: ${uploads(request).length} ảnh` };
+    case 'POST /labor/surnames': return { action: 'labor.surname_add', summary: `Thêm họ "${String(body?.name || '')}" vào bảng họ`, entityType: 'labor_surname' };
+    case 'DELETE /labor/surnames/:id': return { action: 'labor.surname_delete', summary: `Xóa họ #${params.id} khỏi bảng họ`, entityType: 'labor_surname', entityId: params.id };
     case 'POST /labor/export': return { action: 'labor.export', summary: `Xuất file ${download || 'THONG_TIN_NGUOI_LAO_DONG.xlsx'} (${count(body?.rows)} người lao động)` };
 
     case 'POST /sessions': return { action: 'session.create', summary: `Tạo phiên làm việc "${String(body?.name || '')}"`, entityType: 'session', entityId: (result as { id?: string })?.id };
     case 'PUT /sessions/:id': return { action: 'session.save', summary: `Lưu phiên làm việc "${String(body?.name || '')}"`, entityType: 'session', entityId: params.id, coalesce: true };
     case 'DELETE /sessions/:id': return { action: 'session.delete', summary: 'Xóa phiên làm việc', entityType: 'session', entityId: params.id };
+
+    // Phiên hóa đơn gom nhiều tháng. "open" chỉ đọc phiên → không ghi.
+    case 'POST /invoice-sessions/open': return null;
+    case 'POST /invoice-sessions/append': {
+      const total = (result as { session?: { invoiceCount?: number } } | undefined)?.session?.invoiceCount;
+      return { action: 'invoice_session.append', summary: `Gộp hóa đơn vào phiên năm ${String(body?.year || '?')}${total !== undefined ? ` (phiên có ${total} hóa đơn)` : ''}`, entityType: 'company', entityId: String(body?.companyId || '') };
+    }
+    case 'DELETE /invoice-sessions/:sessionId/month/:month': return { action: 'invoice_session.remove_month', summary: `Bỏ hóa đơn tháng ${params.month} khỏi phiên hóa đơn`, entityType: 'invoice_session', entityId: params.sessionId };
+    case 'DELETE /invoice-sessions/:sessionId': return { action: 'invoice_session.delete', summary: 'Xóa phiên hóa đơn', entityType: 'invoice_session', entityId: params.sessionId };
+    case 'PUT /invoice-sessions/settings': return { action: 'invoice_session.settings', summary: `Đặt tự xóa phiên hóa đơn sau ${String(body?.keepDays || '?')} ngày không sửa` };
 
     case 'PUT /features/:id': return { action: 'feature.visibility', summary: `${body?.visible ? 'Hiện' : 'Ẩn'} card "${FEATURE_LABELS[params.id] || params.id}" trên trang chủ`, entityType: 'feature', entityId: params.id };
 

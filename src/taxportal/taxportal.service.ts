@@ -1,3 +1,4 @@
+import { byIssueDate } from './purchase-voucher';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
@@ -231,7 +232,7 @@ const findNode = (node: unknown, name: string, depth = 0): unknown => {
 /** Khóa ghép danh sách cổng ↔ XML: MST người bán + ký hiệu + số (bỏ số 0 đầu). */
 const matchKey = (invoice: Pick<PortalInvoice, 'sellerTaxCode' | 'khhdon' | 'shdon'>) =>
   `${invoice.sellerTaxCode}|${invoice.khhdon.toUpperCase()}|${invoice.shdon.replace(/^0+(?=\d)/, '')}`;
-const invoiceKey = (invoice: Pick<PortalInvoice, 'sellerTaxCode' | 'khmshdon' | 'khhdon' | 'shdon'>) =>
+export const invoiceKey = (invoice: Pick<PortalInvoice, 'sellerTaxCode' | 'khmshdon' | 'khhdon' | 'shdon'>) =>
   `${invoice.sellerTaxCode}_${invoice.khmshdon}${invoice.khhdon}_${invoice.shdon}`;
 
 @Injectable()
@@ -294,6 +295,34 @@ export class TaxPortalService {
 
   getJob(ownerId: number, id: string, withInvoices = true) {
     return this.view(this.job(ownerId, id), withInvoices);
+  }
+
+  /** Hóa đơn + XML gốc của một lượt (để gộp vào phiên hóa đơn). */
+  rawJob(ownerId: number, id: string) {
+    const { invoices, xml, period, periods } = this.job(ownerId, id);
+    return { invoices, xml, period, periods };
+  }
+
+  /**
+   * Tạo lượt mới (đã xong) từ hóa đơn có sẵn — dùng cho phiên hóa đơn gom nhiều tháng: mọi nút tải / xem của lượt
+   * (Excel chi tiết, XML, chứng từ, PDF gốc) chạy trên toàn bộ phiên. xml theo invoiceKey.
+   */
+  /** Bỏ một lượt khỏi bộ nhớ (lượt cũ của phiên hóa đơn khi đã dựng lượt mới). */
+  dropJob(ownerId: number, id: string) {
+    if (this.jobs.get(id)?.ownerId === ownerId) this.jobs.delete(id);
+  }
+
+  registerJob(ownerId: number, invoices: PortalInvoice[], xml: Map<string, Buffer>, phase: string) {
+    this.cleanup();
+    const job: PortalJob = {
+      id: randomUUID(), ownerId, status: 'DONE', phase, done: invoices.length, total: invoices.length,
+      invoices, errors: [], createdAt: Date.now(), xml,
+    };
+    const days = invoices.map((invoice) => this.dayValue(invoice.issueDate)).filter(Boolean);
+    const fmt = (v: number) => { const d = new Date(v); return `${pad(d.getUTCDate())}/${pad(d.getUTCMonth() + 1)}/${d.getUTCFullYear()}`; };
+    if (days.length) job.period = `Từ ngày ${fmt(Math.min(...days))} đến ngày ${fmt(Math.max(...days))}`;
+    this.jobs.set(job.id, job);
+    return this.view(job);
   }
 
   cancel(ownerId: number, id: string) {
@@ -377,7 +406,7 @@ export class TaxPortalService {
       }
     }
     for (const invoice of job.invoices) invoice.dateWarnings = this.dateWarnings(invoice);
-    job.invoices.sort((a, b) => this.dayValue(a.issueDate) - this.dayValue(b.issueDate) || a.shdon.localeCompare(b.shdon));
+    job.invoices.sort(byIssueDate);
     job.phase = `Xong: ${job.invoices.length} hóa đơn.`;
     job.status = 'DONE';
   }
@@ -425,11 +454,14 @@ export class TaxPortalService {
         // Danh sách hóa đơn do tiện ích đồng bộ gửi thẳng từ web → làm danh sách gốc (như file Excel danh sách),
         // các file XML gửi kèm được ghép vào theo người bán + ký hiệu + số.
         try {
-          const data = JSON.parse(buffer.toString('utf8')) as { source?: string; items?: { kind?: string; row?: Record<string, unknown> }[] };
+          const data = JSON.parse(buffer.toString('utf8')) as { source?: string; items?: { kind?: string; row?: Record<string, unknown>; detail?: Record<string, unknown> }[] };
           if (data.source !== 'so-sach-extension' || !Array.isArray(data.items)) throw new Error('sai dạng');
           for (const item of data.items) {
             if (!item?.row || (item.kind !== 'purchase' && item.kind !== 'sold')) continue;
-            listed.push({ invoice: this.fromList(item.kind, item.row), forced: forced || item.kind });
+            const invoice = this.fromList(item.kind, item.row);
+            // Chi tiết lấy ở màn "xem hóa đơn" (hóa đơn cổng không cho tải XML).
+            if (item.detail) this.applyDetail(invoice, item.detail);
+            listed.push({ invoice, forced: forced || item.kind });
           }
         } catch {
           job.errors.push(`${name}: danh sách hóa đơn đồng bộ bị hỏng.`);
@@ -494,11 +526,15 @@ export class TaxPortalService {
         row.signDate = x.signDate;
         row.codeDate = x.codeDate;
         row.taxAuthorityCode = x.taxAuthorityCode;
+        // Khách mua lẻ: danh sách của cổng để trống tên người mua, chỉ XML có "Họ tên người mua hàng".
+        row.buyerName ||= x.buyerName;
+        row.buyerTaxCode ||= x.buyerTaxCode;
         row.lines = x.lines;
         row.extra = { ...x.extra, buyerAddress: row.extra?.buyerAddress || x.extra?.buyerAddress };
         xmlByKey.delete(kindKey(row));
       } else {
-        row.detailError = 'Chưa có file XML';
+        // Đã lấy được dòng hàng ở màn "xem hóa đơn" thì ghi rõ nguồn, không coi là thiếu.
+        row.detailError = row.lines.length ? 'Không có XML — chi tiết lấy từ màn xem hóa đơn' : 'Chưa có file XML';
       }
       add(row, xml?.raw);
     }
@@ -506,6 +542,8 @@ export class TaxPortalService {
     const extraXml = [...xmlByKey.values()].sort((a, b) => this.dayValue(a.invoice.issueDate) - this.dayValue(b.invoice.issueDate) || a.invoice.shdon.localeCompare(b.invoice.shdon, undefined, { numeric: true }));
     for (const { invoice, raw } of extraXml) add(invoice, raw);
     for (const invoice of fromData) add(invoice);
+    // Bảng hiện từ ngày cũ nhất đến mới nhất; cùng ngày thì theo ký hiệu rồi số hóa đơn.
+    job.invoices.sort(byIssueDate);
 
     if (!job.invoices.length && !job.errors.length) job.errors.push('Không tìm thấy hóa đơn nào trong file.');
     if (!job.period && job.invoices.length) {
@@ -820,7 +858,7 @@ export class TaxPortalService {
     };
     const invoices = job.invoices
       .filter((invoice) => invoice.kind === kind)
-      .sort((a, b) => toDay(a.issueDate) - toDay(b.issueDate) || (Number(a.shdon) || 0) - (Number(b.shdon) || 0));
+      .sort(byIssueDate);
     const lineVat = (l: PortalLine) => {
       if (l.vatAmount !== null && l.vatAmount !== undefined) return l.vatAmount;
       const rate = /^(\d+(?:[.,]\d+)?)\s*%$/.exec(l.vatRate || '');
@@ -925,6 +963,90 @@ export class TaxPortalService {
     return { buffer: Buffer.from(await workbook.xlsx.writeBuffer()), filename };
   }
 
+  /**
+   * File 2 trang đúng như bảng kết quả trên web: "Tổng hợp" (mỗi hóa đơn 1 dòng, mua và bán chung),
+   * "Chi tiết" (mỗi dòng hàng 1 dòng). Khác với excelDetail() ở trên (49 cột, tách riêng mua/bán,
+   * theo đúng mẫu import của cổng) — file này gọn hơn, để xem nhanh / gửi người khác.
+   */
+  async excelOverview(ownerId: number, id: string, only?: "summary" | "detail"): Promise<{ buffer: Buffer; filename: string }> {
+    const job = this.job(ownerId, id);
+    const invoices = [...job.invoices].sort(byIssueDate);
+    const head = (row: ExcelJS.Row, headers: string[]) => {
+      headers.forEach((text, index) => {
+        const cell = row.getCell(index + 1);
+        cell.value = text;
+        cell.font = { bold: true, name: 'Calibri' };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFDE047' } };
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+      });
+    };
+    const kindText = (kind: InvoiceKind) => (kind === 'purchase' ? 'Mua vào' : 'Bán ra');
+    const statusOf = (i: PortalInvoice) => i.statusText || STATUS_LABELS[i.status ?? -1] || '';
+    const checkOf = (i: PortalInvoice) => i.checkText || PROCESS_LABELS[i.processResult ?? -1] || '';
+
+    const workbook = new ExcelJS.Workbook();
+
+    const summarySheet = workbook.addWorksheet('Tổng hợp');
+    const summaryCols = [
+      { header: 'Loại', width: 10 }, { header: 'Ký hiệu mẫu số', width: 14 }, { header: 'Ký hiệu hóa đơn', width: 12 },
+      { header: 'Số hóa đơn', width: 14 }, { header: 'Ngày lập', width: 13 }, { header: 'Người bán', width: 32 },
+      { header: 'MST người bán', width: 16 }, { header: 'Người mua', width: 32 }, { header: 'MST người mua', width: 16 },
+      { header: 'Chưa thuế', width: 16 }, { header: 'Thuế', width: 14 }, { header: 'Tổng tiền', width: 16 },
+      { header: 'Trạng thái', width: 20 }, { header: 'Kết quả kiểm tra', width: 25 }, { header: 'Dòng hàng', width: 10 },
+      { header: 'Cảnh báo ngày', width: 25 },
+    ];
+    summarySheet.columns = summaryCols.map((c) => ({ width: c.width }));
+    head(summarySheet.getRow(1), summaryCols.map((c) => c.header));
+    invoices.forEach((invoice, index) => {
+      const row = summarySheet.getRow(index + 2);
+      row.values = [
+        kindText(invoice.kind), invoice.khmshdon, invoice.khhdon, invoice.shdon, invoice.issueDate,
+        invoice.sellerName, invoice.sellerTaxCode, invoice.buyerName, invoice.buyerTaxCode,
+        invoice.amountBeforeTax, invoice.vatAmount, invoice.totalAmount,
+        statusOf(invoice), checkOf(invoice), invoice.detailError || invoice.lines.length, invoice.dateWarnings.join('; '),
+      ];
+      [7, 9].forEach((col) => (row.getCell(col).numFmt = '@'));
+    });
+    summarySheet.views = [{ state: 'frozen', ySplit: 1 }];
+
+    const detailSheet = workbook.addWorksheet('Chi tiết');
+    const detailCols = [
+      { header: 'Loại', width: 10 }, { header: 'Ký hiệu mẫu số', width: 14 }, { header: 'Ký hiệu hóa đơn', width: 12 },
+      { header: 'Số hóa đơn', width: 14 }, { header: 'Ngày lập', width: 13 }, { header: 'Người bán', width: 32 },
+      { header: 'MST người bán', width: 16 }, { header: 'Người mua', width: 32 }, { header: 'MST người mua', width: 16 },
+      { header: 'Mã hàng', width: 14 }, { header: 'Tên hàng hóa, dịch vụ', width: 36 }, { header: 'ĐVT', width: 10 },
+      { header: 'Số lượng', width: 12 }, { header: 'Đơn giá', width: 14 }, { header: 'Thành tiền', width: 16 },
+      { header: 'Thuế suất', width: 12 }, { header: 'Tiền thuế', width: 14 }, { header: 'Chiết khấu', width: 14 },
+      { header: 'Tổng tiền hóa đơn', width: 16 }, { header: 'Trạng thái', width: 20 },
+    ];
+    detailSheet.columns = detailCols.map((c) => ({ width: c.width }));
+    head(detailSheet.getRow(1), detailCols.map((c) => c.header));
+    let r = 2;
+    for (const invoice of invoices) {
+      const lines = invoice.lines.length ? invoice.lines : [null];
+      for (const line of lines) {
+        const row = detailSheet.getRow(r);
+        row.values = [
+          kindText(invoice.kind), invoice.khmshdon, invoice.khhdon, invoice.shdon, invoice.issueDate,
+          invoice.sellerName, invoice.sellerTaxCode, invoice.buyerName, invoice.buyerTaxCode,
+          line?.code || '', line?.name || invoice.detailError || '', line?.unit || '', line?.quantity ?? null,
+          line?.unitPrice ?? null, line?.amount ?? null, line?.vatRate || '', line?.vatAmount ?? null, line?.discount ?? null,
+          invoice.totalAmount, statusOf(invoice),
+        ];
+        [7, 9].forEach((col) => (row.getCell(col).numFmt = '@'));
+        r += 1;
+      }
+    }
+    detailSheet.views = [{ state: 'frozen', ySplit: 1 }];
+    if (only === 'summary') workbook.removeWorksheet(detailSheet.id);
+    if (only === 'detail') workbook.removeWorksheet(summarySheet.id);
+
+    const days = invoices.map((invoice) => (/^(\d{2})\/(\d{2})\/(\d{4})$/.exec(invoice.issueDate || '') ? invoice.issueDate.split('/').reverse().join('-') : '')).filter(Boolean);
+    const range = days.length ? `${days[0]}_${days[days.length - 1]}` : '';
+    const filename = [only === 'summary' ? 'Tong_hop_hoa_don' : only === 'detail' ? 'Chi_tiet_hoa_don' : 'Bang_ke_hoa_don', range].filter(Boolean).join('_') + '.xlsx';
+    return { buffer: Buffer.from(await workbook.xlsx.writeBuffer()), filename };
+  }
+
   async xmlZip(ownerId: number, id: string): Promise<Buffer> {
     const job = this.job(ownerId, id);
     if (!job.xml.size) throw new BadRequestException('Lần lấy này chưa tải XML (tích "Tải cả file XML" khi lấy hóa đơn).');
@@ -953,7 +1075,7 @@ export class TaxPortalService {
       sellerTaxCode: str(row.nbmst),
       sellerName: str(row.nbten),
       buyerTaxCode: str(row.nmmst),
-      buyerName: str(row.nmten),
+      buyerName: str(row.nmten || row.nmtnmua),
       amountBeforeTax: num(row.tgtcthue),
       vatAmount: num(row.tgtthue),
       totalAmount: num(row.tgtttbso),
@@ -970,7 +1092,7 @@ export class TaxPortalService {
     invoice.codeDate ||= portalDate(detail.ncma);
     invoice.taxAuthorityCode ||= str(detail.mhdon);
     invoice.sellerName ||= str(detail.nbten);
-    invoice.buyerName ||= str(detail.nmten);
+    invoice.buyerName ||= str(detail.nmten || detail.nmtnmua);
     invoice.buyerTaxCode ||= str(detail.nmmst);
     const rows = (detail.hdhhdvu || detail.hhdvu || []) as Record<string, unknown>[];
     invoice.lines = (Array.isArray(rows) ? rows : []).map((row) => ({
