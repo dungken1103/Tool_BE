@@ -1,6 +1,6 @@
 import { Body, Controller, Delete, Get, Param, Post, Put, Query } from '@nestjs/common';
-import { CurrentUser } from '../auth/auth.guard';
-import { UserView } from '../auth/auth.types';
+import { CurrentUser } from '../../core/auth/auth.guard';
+import { UserView } from '../../core/auth/auth.types';
 import { SessionInput, SessionsService } from './sessions.service';
 
 /** Phiên làm việc của chính tài khoản đang đăng nhập. */

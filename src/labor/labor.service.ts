@@ -1,7 +1,7 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Schema, Type } from '@google/genai';
 import ExcelJS from 'exceljs';
-import { GeminiService } from '../gemini/gemini.service';
+import { GeminiService } from '../core/gemini/gemini.service';
 import { parseMrz, sameName } from './mrz';
 
 /** Một ảnh giấy tờ đọc được (một mặt của CCCD / căn cước / CMND). Ảnh không được lưu trên máy chủ. */

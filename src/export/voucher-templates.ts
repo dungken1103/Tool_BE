@@ -43,7 +43,7 @@ const AMIS_INVOICE_COLUMNS = [
   account('purchaseGroup', 'Nhóm HHDV mua vào'), text('supplierCode', 'Mã NCC'), text('supplierName', 'Tên NCC'), text('supplierTaxCode', 'Mã số thuế NCC'),
 ];
 
-/** Mẫu "FILE MẪU … ĐỂ NHẬP VÀO PHẦN MỀM AMIS ACCOUNTING" (Tài liệu tham khảo/AMIS); tiêu đề ở dòng 8 như mẫu ASP. */
+/** Mẫu "FILE MẪU … ĐỂ NHẬP VÀO PHẦN MỀM AMIS ACCOUNTING" (Tài liệu tham khảo/3 Chứng từ mua bán (mẫu nhập phần mềm)/AMIS); tiêu đề ở dòng 8 như mẫu ASP. */
 const AMIS: Partial<Record<VoucherKind, VoucherTemplate>> = {
   receipts: {
     file: 'AMIS/Phieu_thu_tien_gui.xlsx',
@@ -108,7 +108,7 @@ const SME_TAX = [
   money('vatRate', '% thuế GTGT'), money('otherTaxRate', 'Tỷ lệ tính thuế (Thuế suất KHAC)'), money('amountBeforeTax', 'Giá trị HHDV chưa thuế'),
 ];
 
-/** Mẫu MISA SME (Tài liệu tham khảo/SME): tiêu đề ở dòng 1. */
+/** Mẫu MISA SME (Tài liệu tham khảo/3 Chứng từ mua bán (mẫu nhập phần mềm)/SME): tiêu đề ở dòng 1. */
 const SME: Partial<Record<VoucherKind, VoucherTemplate>> = {
   receipts: {
     file: 'SME/Phieu_thu_tien_gui.xlsx',

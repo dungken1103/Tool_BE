@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const logic = require('../dist/invoice-sessions/invoice-session.logic.js');
+const logic = require('../dist/invoice/invoice-sessions/invoice-session.logic.js');
 const { sessionKey, mergeInvoices, countByMonth, dropMonth, cleanupDue, vietnamDate, clampKeepDays, DEFAULT_KEEP_DAYS } = logic;
 
 const inv = (shdon, issueDate, extra = {}) => ({ kind: 'purchase', sellerTaxCode: '0101', khmshdon: '1', khhdon: 'C26TAA', shdon, issueDate, ...extra });

@@ -13,7 +13,7 @@ const account = (key: string, header: string): TemplateColumn => ({ key, header,
 /** Cột mẫu có nhưng công cụ không có dữ liệu để điền. */
 const blank = (header: string): TemplateColumn => ({ key: '', header, type: 'text' });
 
-/** "Mẫu Mua hàng trong nước" (Tài liệu tham khảo/Mua_hang_trong_nuoc.xls) của phần mềm ASP; tiêu đề cột dòng 8. */
+/** "Mẫu Mua hàng trong nước" (Tài liệu tham khảo/3 Chứng từ mua bán (mẫu nhập phần mềm)/Mua_hang_trong_nuoc.xls) của phần mềm ASP; tiêu đề cột dòng 8. */
 export const ASP_PURCHASE_TEMPLATE: PurchaseTemplate = {
   file: 'Mua_hang_trong_nuoc.xlsx',
   headerRow: 8,
@@ -54,7 +54,7 @@ export const ASP_PURCHASE_TEMPLATE: PurchaseTemplate = {
   ],
 };
 
-/** "FILE MẪU … ĐỂ NHẬP VÀO PHẦN MỀM AMIS ACCOUNTING" (Tài liệu tham khảo): giống mẫu ASP, thêm cột "Tên ngân hàng chi". */
+/** "FILE MẪU … ĐỂ NHẬP VÀO PHẦN MỀM AMIS ACCOUNTING" (Tài liệu tham khảo/3 Chứng từ mua bán (mẫu nhập phần mềm)/AMIS): giống mẫu ASP, thêm cột "Tên ngân hàng chi". */
 export const AMIS_PURCHASE_TEMPLATE: PurchaseTemplate = {
   file: 'AMIS/Mua_hang_trong_nuoc.xlsx',
   headerRow: 8,

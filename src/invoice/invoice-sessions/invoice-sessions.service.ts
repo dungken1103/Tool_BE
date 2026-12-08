@@ -1,8 +1,8 @@
 import { ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { AuditService } from '../audit/audit.service';
-import { AuthService } from '../auth/auth.service';
-import type { UserView } from '../auth/auth.types';
-import { DatabaseService } from '../database/database.service';
+import { AuditService } from '../../core/audit/audit.service';
+import { AuthService } from '../../core/auth/auth.service';
+import type { UserView } from '../../core/auth/auth.types';
+import { DatabaseService } from '../../core/database/database.service';
 import { PortalInvoice, TaxPortalService, invoiceKey } from '../taxportal/taxportal.service';
 import { SessionInvoice, clampKeepDays, cleanupDue, countByMonth, sessionKey, vietnamDate } from './invoice-session.logic';
 import * as sql from './invoice-sessions.sql';

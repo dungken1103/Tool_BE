@@ -125,6 +125,8 @@ export function describe(method: string, routePath: string, request: AuthRequest
       const label = CATALOG_LABELS[params.kind] || params.kind;
       return { action: 'company.catalog', summary: `Nhập danh mục ${label} từ file ${fileNames(request)}${after ? `: ${countChange(before?.[key], after[key], label)}` : ''}`, ...company };
     }
+    case 'POST /companies/:id/catalog-items':
+      return { action: 'company.catalog_items', summary: `Nhập danh sách hàng hóa, dịch vụ từ file ${fileNames(request)}${after ? `: ${countChange(before?.items, after.items, 'mặt hàng')}` : ''}`, ...company };
     case 'POST /companies/:id/bank-accounts':
       return { action: 'company.bank_accounts', summary: `Nhập danh sách tài khoản ngân hàng từ file ${fileNames(request)}${after ? `: ${countChange(before?.bankAccounts, after.bankAccounts, 'tài khoản')}` : ''}`, ...company };
     case 'POST /companies/:id/ledger/:kind': {
@@ -172,6 +174,7 @@ export function describe(method: string, routePath: string, request: AuthRequest
     case 'POST /tax-portal/pdf-zip': return { action: 'taxportal.pdf_zip', summary: `Tải gói PDF hóa đơn gốc ${download || 'Hoa_don_PDF_goc.zip'} (${uploads(request).length} tệp PDF)` };
 
     // Không ghi tên / số CCCD vào nhật ký: chỉ số ảnh, số người.
+    case 'PUT /labor/settings': return { action: 'labor.settings', summary: `Đổi cài đặt thẻ người lao động: tự đặt tên file Word = ${body?.customWordName === true ? 'bật' : 'tắt'}` };
     case 'POST /labor/read': return { action: 'labor.read', summary: `Đọc ảnh CCCD bằng AI: ${uploads(request).length} ảnh` };
     case 'POST /labor/surnames': return { action: 'labor.surname_add', summary: `Thêm họ "${String(body?.name || '')}" vào bảng họ`, entityType: 'labor_surname' };
     case 'DELETE /labor/surnames/:id': return { action: 'labor.surname_delete', summary: `Xóa họ #${params.id} khỏi bảng họ`, entityType: 'labor_surname', entityId: params.id };

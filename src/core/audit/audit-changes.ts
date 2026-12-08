@@ -10,6 +10,7 @@ export interface CompanySnapshot {
   customers?: unknown[];
   suppliers?: unknown[];
   employees?: unknown[];
+  items?: unknown[];
   bankAccounts?: unknown[];
   sales?: unknown[];
   purchases?: unknown[];

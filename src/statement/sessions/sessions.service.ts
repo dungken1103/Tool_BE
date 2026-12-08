@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { randomUUID } from 'crypto';
-import { DatabaseService } from '../database/database.service';
+import { DatabaseService } from '../../core/database/database.service';
 
 /** Một lưu ý cần sửa, chụp lại lúc lưu (lệch số dư, ô AI không chắc, thiếu TK…). */
 export interface SessionIssue {

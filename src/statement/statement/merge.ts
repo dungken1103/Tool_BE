@@ -1,4 +1,4 @@
-import { parseVnDate } from '../common/values';
+import { parseVnDate } from '../../core/common/values';
 import { ExtractedTransaction, StatementFileResult } from './statement.types';
 
 /**

@@ -4,7 +4,7 @@ import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { XMLParser } from 'fast-xml-parser';
 import { randomUUID } from 'crypto';
-import { loadUploadedWorkbook } from '../common/excel-file';
+import { loadUploadedWorkbook } from '../../core/common/excel-file';
 
 /**
  * Lấy hóa đơn điện tử từ cổng hoadondientu.gdt.gov.vn bằng tài khoản người nộp thuế của chính người dùng.
@@ -189,6 +189,13 @@ const num = (value: unknown): number | null => {
   if (value === null || value === undefined || value === '') return null;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
+};
+/** Thuế suất cổng trả về: "8%" giữ nguyên; số 8 / 0.08 → "8%"; chữ (KCT, KKKNT, KHAC:5%) giữ nguyên. */
+const portalRate = (value: unknown) => {
+  const text = str(value);
+  if (!/^\d+(?:[.,]\d+)?$/.test(text)) return text;
+  const number = Number(text.replace(',', '.'));
+  return `${number > 0 && number < 1 ? Math.round(number * 10000) / 100 : number}%`;
 };
 const str = (value: unknown) => (value === null || value === undefined ? '' : String(value).trim());
 /** Ngày của cổng (ISO "2026-11-26T00:00:00Z" hoặc "26/11/2026") → DD/MM/YYYY theo giờ Việt Nam. */
@@ -1101,9 +1108,10 @@ export class TaxPortalService {
       unit: str(row.dvtinh),
       quantity: num(row.sluong),
       unitPrice: num(row.dgia),
+      discountRate: num(row.tlckhau),
       discount: num(row.stckhau),
       amount: num(row.thtien),
-      vatRate: str(row.ltsuat ?? row.tsuat),
+      vatRate: portalRate(row.ltsuat ?? row.tsuat),
       vatAmount: num(row.tthue),
     }));
   }

@@ -12,6 +12,16 @@ export interface CatalogObject {
   createdAt?: string;
 }
 
+/** Một dòng của "Danh sách hàng hóa, dịch vụ" (vật tư hàng hóa) trong phần mềm kế toán. */
+export interface CatalogItem {
+  code: string;
+  name: string;
+  /** Đơn vị tính chính. */
+  unit: string;
+  /** Đơn vị chuyển đổi (trống nếu không có). */
+  altUnit: string;
+}
+
 /** Loại phiếu xuất ra (mỗi loại một file mẫu). */
 export type VoucherType = 'RECEIPT' | 'PAYMENT' | 'CASH_RECEIPT' | 'CASH_PAYMENT';
 
@@ -109,6 +119,8 @@ export interface Company {
   createdAt: string;
   customers: CatalogObject[];
   suppliers: CatalogObject[];
+  /** Danh mục hàng hóa, dịch vụ — để gán mã hàng cho hóa đơn mua vào (công ty cũ có thể chưa có). */
+  items?: CatalogItem[];
   /** Danh sách nhân viên (mã + tên) — dùng làm đối tượng khi người chuyển tiền là nhân viên. */
   employees: CatalogObject[];
   /** Tài khoản ngân hàng của chính công ty: số TK / tên ngân hàng trên phiếu lấy đúng theo danh sách này. */

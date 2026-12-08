@@ -1,6 +1,6 @@
 import type { TemplateColumn } from './export.types';
 
-/** "Chứng từ bán hàng đa tiền tệ" MISA AMIS (Tài liệu tham khảo/Mau_ban_hang_da_tien_te.xls); tiêu đề cột dòng 8. */
+/** "Chứng từ bán hàng đa tiền tệ" MISA AMIS (Tài liệu tham khảo/3 Chứng từ mua bán (mẫu nhập phần mềm)/Mau_ban_hang_da_tien_te.xls); tiêu đề cột dòng 8. */
 export const SALES_FILE = 'Ban_hang_da_tien_te.xlsx';
 export const SALES_HEADER_ROW = 8;
 

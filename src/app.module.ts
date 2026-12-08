@@ -1,19 +1,19 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
-import { AuditModule } from './audit/audit.module';
-import { AuthModule } from './auth/auth.module';
+import { AuditModule } from './core/audit/audit.module';
+import { AuthModule } from './core/auth/auth.module';
 import { CompanyModule } from './company/company.module';
-import { DatabaseModule } from './database/database.service';
+import { DatabaseModule } from './core/database/database.service';
 import { ExportModule } from './export/export.module';
-import { FeaturesModule } from './features/features.module';
-import { GeminiModule } from './gemini/gemini.module';
-import { InvoiceModule } from './invoice/invoice.module';
-import { KeysModule } from './keys/keys.module';
-import { InvoiceSessionsModule } from './invoice-sessions/invoice-sessions.module';
+import { FeaturesModule } from './core/features/features.module';
+import { GeminiModule } from './core/gemini/gemini.module';
+import { InvoiceModule } from './invoice/invoice/invoice.module';
+import { KeysModule } from './core/keys/keys.module';
+import { InvoiceSessionsModule } from './invoice/invoice-sessions/invoice-sessions.module';
 import { LaborModule } from './labor/labor.module';
-import { SessionsModule } from './sessions/sessions.module';
-import { StatementModule } from './statement/statement.module';
-import { TaxPortalModule } from './taxportal/taxportal.module';
+import { SessionsModule } from './statement/sessions/sessions.module';
+import { StatementModule } from './statement/statement/statement.module';
+import { TaxPortalModule } from './invoice/taxportal/taxportal.module';
 
 @Module({
   imports: [

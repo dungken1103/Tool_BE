@@ -1,6 +1,6 @@
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
-import { parseVnDate } from '../common/values';
+import { parseVnDate } from '../core/common/values';
 import { StatementReport } from './export.types';
 import { EXPORT_FONT, writeWithArialDefault } from './workbook-text';
 
@@ -99,7 +99,7 @@ export async function buildStatementReport(report: StatementReport) {
   const detail = workbook.addWorksheet(DETAIL, {
     views: [{ state: 'frozen', ySplit: 11, topLeftCell: 'A12', activeCell: 'A1' }],
   });
-  [7, 14, 11, 18, 28, 20, 20, 22, 68].forEach((width, index) => (detail.getColumn(index + 1).width = width));
+  [7, 14, 11, 18, 28, 20, 20, 22, 68, 42].forEach((width, index) => (detail.getColumn(index + 1).width = width));
 
   const bankTitle = [report.bankName, report.branch && !/CHI NH[ÁA]NH/i.test(report.bankName || '') ? `CHI NHÁNH ${report.branch}` : '']
     .filter(Boolean)
@@ -127,9 +127,11 @@ export async function buildStatementReport(report: StatementReport) {
   put(detail, 'H9', report.openingBalance, { font: FONT.label, fill: FILL.grey, border: BORDER.grid, align: 'right', numFmt: MONEY });
   put(detail, 'I9', 'Số dư đầu kỳ theo sao kê gốc', { font: FONT.note, fill: FILL.grey, border: BORDER.grid, align: 'left' });
 
+  const withBeneficiary = transactions.some((item) => item.beneficiary);
   const headers = [
     'STT', 'Ngày GD\n(TNX Date)', 'Tháng', 'Số CT\n(Doc No)', 'Phân loại GD\n(Category)', 'Số tiền ghi nợ\n(Debit / Chi)',
     'Số tiền ghi có\n(Credit / Thu)', 'Số dư tính toán\n(Calculated Balance)', 'Nội dung chi tiết\n(Transactions in detail)',
+    ...(withBeneficiary ? ['Tên người thụ hưởng\n(Beneficiary)'] : []),
   ];
   headers.forEach((text, index) =>
     put(detail, detail.getCell(11, index + 1).address, text, { font: FONT.header, fill: FILL.navy, border: BORDER.header, align: 'center' }),
@@ -151,6 +153,7 @@ export async function buildStatementReport(report: StatementReport) {
     put(detail, `G${row}`, transaction.credit, { ...base, align: 'right', numFmt: MONEY });
     put(detail, `H${row}`, formula(`H${index ? row - 1 : 9}-F${row}+G${row}`, balance), { ...base, font: FONT.label, align: 'right', numFmt: MONEY });
     put(detail, `I${row}`, transaction.description, { ...base, align: 'left' });
+    if (withBeneficiary) put(detail, `J${row}`, transaction.beneficiary || '', { ...base, align: 'left' });
     detail.getRow(row).height = 24;
     detail.getCell(`E${row}`).dataValidation = {
       type: 'list', allowBlank: true, showErrorMessage: false, formulae: [`"${report.categories.join(',')}"`],

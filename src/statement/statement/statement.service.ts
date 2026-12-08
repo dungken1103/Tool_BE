@@ -2,13 +2,13 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { ConfigService } from '@nestjs/config';
 import { Part, Schema, Type } from '@google/genai';
 import { randomUUID } from 'crypto';
-import { mapWithConcurrency } from '../common/concurrency';
-import { loadUploadedWorkbook } from '../common/excel-file';
+import { mapWithConcurrency } from '../../core/common/concurrency';
+import { loadUploadedWorkbook } from '../../core/common/excel-file';
 import { bankFromFileName, parseStatementWorkbook } from './excel-statement';
 import { mergeStatements } from './merge';
-import { splitPdf } from '../common/pdf';
-import { parseVnDate, toNumberOrNull, toStringOrNull } from '../common/values';
-import { GeminiService } from '../gemini/gemini.service';
+import { splitPdf } from '../../core/common/pdf';
+import { parseVnDate, toNumberOrNull, toStringOrNull } from '../../core/common/values';
+import { GeminiService } from '../../core/gemini/gemini.service';
 import { StatementStore, fileHash } from './statement.store';
 import {
   ExtractedTransaction,

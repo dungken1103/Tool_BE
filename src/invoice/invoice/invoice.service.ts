@@ -2,9 +2,9 @@ import { Injectable } from '@nestjs/common';
 import { Part, Schema, Type } from '@google/genai';
 import { XMLParser } from 'fast-xml-parser';
 import { randomUUID } from 'crypto';
-import { mapWithConcurrency } from '../common/concurrency';
-import { toNumberOrNull, toStringOrNull } from '../common/values';
-import { GeminiService } from '../gemini/gemini.service';
+import { mapWithConcurrency } from '../../core/common/concurrency';
+import { toNumberOrNull, toStringOrNull } from '../../core/common/values';
+import { GeminiService } from '../../core/gemini/gemini.service';
 import { Invoice } from './invoice.types';
 import JSZip from 'jszip';
 

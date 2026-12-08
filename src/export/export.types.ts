@@ -37,6 +37,8 @@ export interface StatementReportTransaction {
   debit: number | null;
   credit: number | null;
   description: string;
+  /** Tên người thụ hưởng (từ file lệnh chuyển tiền); có ít nhất một dòng thì sao kê xuất thêm cột này. */
+  beneficiary?: string;
 }
 
 /** Dữ liệu cho file "Sao kê tài khoản" theo mẫu Sao_ke_tai_khoan_do gemini chuyen sang.xlsx. */

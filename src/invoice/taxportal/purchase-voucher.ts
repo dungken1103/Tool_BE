@@ -1,4 +1,4 @@
-import type { VoucherRow } from '../export/export.types';
+import type { VoucherRow } from '../../export/export.types';
 import type { PortalInvoice, PortalLine } from './taxportal.service';
 
 /** Giá trị áp cho mọi dòng — người dùng chọn trên web trước khi tải (công cụ không tự suy đoán). */
@@ -45,13 +45,23 @@ export const dayValue = (value: string) => {
 export const byIssueDate = (a: PortalInvoice, b: PortalInvoice) => dayValue(a.issueDate) - dayValue(b.issueDate)
   || (a.khhdon || '').localeCompare(b.khhdon || '') || (Number(a.shdon) || 0) - (Number(b.shdon) || 0);
 
-/** "8%" → thuế suất 8; "KHAC:5,26%" → thuế suất khác 5.26; KCT / KKKNT / trống → để trống. */
+/** "8%" → thuế suất 8; "8" / "0.08" (cổng trả số) → 8; "KHAC:5,26%" → thuế suất khác 5.26; KCT / KKKNT / trống → để trống. */
 export function vatRates(text: string): { vatRate: number | null; otherTaxRate: number | null } {
   const value = (text || '').trim().replace(',', '.');
   const other = /^KHAC\s*:?\s*(\d+(?:\.\d+)?)\s*%?$/i.exec(value);
   if (other) return { vatRate: null, otherTaxRate: Number(other[1]) };
-  const plain = /^(\d+(?:\.\d+)?)\s*%$/.exec(value);
-  return { vatRate: plain ? Number(plain[1]) : null, otherTaxRate: null };
+  const plain = /^(\d+(?:\.\d+)?)\s*%?$/.exec(value);
+  if (!plain) return { vatRate: null, otherTaxRate: null };
+  const number = Number(plain[1]);
+  // Không có dấu % mà < 1 (0.08, 0.1) là dạng tỷ lệ → đổi ra phần trăm.
+  return { vatRate: !value.includes('%') && number > 0 && number < 1 ? Math.round(number * 10000) / 100 : number, otherTaxRate: null };
+}
+
+/** Thuế suất suy từ tiền thuế / tiền chưa thuế khi hóa đơn không ghi thuế suất ở dòng (chỉ nhận các mức phổ biến). */
+export function inferVatRate(amount: number | null | undefined, vat: number | null | undefined): number | null {
+  if (!amount || vat === null || vat === undefined) return null;
+  const percent = (vat / amount) * 100;
+  return [0, 5, 8, 10].find((rate) => Math.abs(percent - rate) < 0.35) ?? null;
 }
 
 /** Hóa đơn đã bị thay thế (4) hoặc đã bị hủy (6): không đưa vào chứng từ. */
@@ -108,7 +118,12 @@ export function purchaseRows(invoices: PortalInvoice[], options: PurchaseOptions
       const discountLine = /chiết khấu/i.test(line?.nature || '');
       const sign = (value: number | null | undefined) => (value === null || value === undefined ? null : discountLine ? -Math.abs(value) : value);
       const amount = line ? sign(line.amount) : invoice.amountBeforeTax;
-      const rates = line ? vatRates(line.vatRate) : { vatRate: null, otherTaxRate: null };
+      let rates = line ? vatRates(line.vatRate) : { vatRate: null, otherTaxRate: null };
+      if (rates.vatRate === null && rates.otherTaxRate === null && !/KCT|KKKNT/i.test(line?.vatRate || '')) {
+        // Dòng không ghi thuế suất: lấy theo tiền thuế của dòng, hoặc của cả hóa đơn khi chưa có chi tiết.
+        const inferred = line ? inferVatRate(line.amount, line.vatAmount) : inferVatRate(invoice.amountBeforeTax, invoice.vatAmount);
+        if (inferred !== null) rates = { vatRate: inferred, otherTaxRate: null };
+      }
       const computed = rates.vatRate ?? rates.otherTaxRate;
       const vatAmount = !line
         ? invoice.vatAmount

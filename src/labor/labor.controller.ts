@@ -1,11 +1,12 @@
-import { BadRequestException, Body, Controller, Delete, Get, Param, ParseIntPipe, Post, Res, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Param, ParseIntPipe, Post, Put, Res, UploadedFiles, UseInterceptors } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { memoryStorage } from 'multer';
-import { AdminOnly, CurrentUser } from '../auth/auth.guard';
-import type { UserView } from '../auth/auth.types';
+import { AdminOnly, CurrentUser } from '../core/auth/auth.guard';
+import type { UserView } from '../core/auth/auth.types';
 import { LaborRow, LaborService } from './labor.service';
 import { SurnamesService } from './surnames.service';
+import { LaborSettings, LaborSettingsService } from './labor-settings.service';
 
 /** Số ảnh tối đa mỗi lần gọi AI: web tự chia lô (ảnh CCCD nhỏ, gộp nhiều ảnh một lần đỡ tốn lượt gọi). */
 const MAX_IMAGES = 10;
@@ -13,7 +14,19 @@ const MAX_IMAGES = 10;
 /** Thông tin người lao động từ ảnh CCCD / căn cước / CMND (thử nghiệm). Ảnh chỉ nằm trong bộ nhớ để gửi AI, không lưu. */
 @Controller('labor')
 export class LaborController {
-  constructor(private readonly labor: LaborService, private readonly surnames: SurnamesService) {}
+  constructor(private readonly labor: LaborService, private readonly surnames: SurnamesService, private readonly settings: LaborSettingsService) {}
+
+  /** Cài đặt chung của thẻ (vd có cho tự đặt tên file Word không): ai cũng đọc được, chỉ admin sửa. */
+  @Get('settings')
+  getSettings() {
+    return this.settings.get();
+  }
+
+  @AdminOnly()
+  @Put('settings')
+  setSettings(@Body() body: Partial<LaborSettings>) {
+    return this.settings.set(body || {});
+  }
 
   /** Bảng họ dùng để gợi ý khi kiểm tra họ tên: ai dùng thẻ này cũng xem được. */
   @Get('surnames')

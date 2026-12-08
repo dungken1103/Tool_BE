@@ -14,10 +14,10 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import { Response } from 'express';
 import { memoryStorage } from 'multer';
-import { loadUploadedWorkbook } from '../common/excel-file';
-import { CompanyScoped, CurrentUser, StaffOnly } from '../auth/auth.guard';
-import { AuthService } from '../auth/auth.service';
-import type { UserView } from '../auth/auth.types';
+import { loadUploadedWorkbook } from '../core/common/excel-file';
+import { CompanyScoped, CurrentUser, StaffOnly } from '../core/auth/auth.guard';
+import { AuthService } from '../core/auth/auth.service';
+import type { UserView } from '../core/auth/auth.types';
 import { buildRulesWorkbook, parseRulesWorkbook } from './rules-excel';
 import { CompanyService } from './company.service';
 import { AccountingRule, CatalogObject, CompanySettings, NameAlias } from './company.types';
@@ -73,6 +73,14 @@ export class CompanyController {
   @Patch(':id')
   rename(@Param('id') id: string, @Body() body: { name: string }) {
     return this.companyService.rename(id, body?.name);
+  }
+
+  /** Danh sách hàng hóa, dịch vụ (đường dẫn riêng, không nhầm với loại đối tượng). */
+  @Post(':id/catalog-items')
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
+  importItems(@Param('id') id: string, @UploadedFile() file: Express.Multer.File) {
+    if (!file) throw new BadRequestException('Vui lòng chọn file danh sách hàng hóa, dịch vụ.');
+    return this.companyService.importItems(id, file);
   }
 
   @Post(':id/catalog/:kind')

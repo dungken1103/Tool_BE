@@ -4,7 +4,7 @@ import { NestExpressApplication } from '@nestjs/platform-express';
 import type { NextFunction, Request, Response } from 'express';
 import { AppModule } from './app.module';
 import * as path from 'path';
-import { allHttps, frontendOrigins, isSameOrigin } from './common/origins';
+import { allHttps, frontendOrigins, isSameOrigin } from './core/common/origins';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {

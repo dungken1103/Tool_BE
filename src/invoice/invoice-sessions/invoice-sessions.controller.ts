@@ -1,7 +1,7 @@
 import { Body, Controller, Delete, Get, Param, ParseIntPipe, ParseUUIDPipe, Post, Put } from '@nestjs/common';
 import { IsInt, IsString, Max, Min, MinLength } from 'class-validator';
-import { AdminOnly, CurrentUser } from '../auth/auth.guard';
-import type { UserView } from '../auth/auth.types';
+import { AdminOnly, CurrentUser } from '../../core/auth/auth.guard';
+import type { UserView } from '../../core/auth/auth.types';
 import { InvoiceSessionsService } from './invoice-sessions.service';
 
 class OpenDto {

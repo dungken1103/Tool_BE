@@ -3,11 +3,11 @@ import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { memoryStorage } from 'multer';
 import JSZip from 'jszip';
-import { CurrentUser } from '../auth/auth.guard';
-import { UserView } from '../auth/auth.types';
+import { CurrentUser } from '../../core/auth/auth.guard';
+import { UserView } from '../../core/auth/auth.types';
 import { InvoiceKind, TaxPortalService } from './taxportal.service';
-import { ExportService } from '../export/export.service';
-import { formatOf } from '../export/voucher-templates';
+import { ExportService } from '../../export/export.service';
+import { formatOf } from '../../export/voucher-templates';
 import { NO_STOCK, PurchaseOptions, STOCK, purchaseRows } from './purchase-voucher';
 import { SalesOptions, salesRows } from './sales-voucher';
 

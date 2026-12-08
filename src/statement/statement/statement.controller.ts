@@ -13,7 +13,9 @@ import {
 import { FilesInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { memoryStorage } from 'multer';
+import { loadUploadedWorkbook, uploadedName } from '../../core/common/excel-file';
 import { StatementService, isExcelFile } from './statement.service';
+import { TransferOrder, parseTransferList } from './transfer-list';
 import { ExtractionJob } from './statement.types';
 
 const ACCEPTED_MIME_TYPES = new Set([
@@ -30,6 +32,25 @@ const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 @Controller('statement')
 export class StatementController {
   constructor(private readonly statementService: StatementService) {}
+
+  /** Đọc file lệnh chuyển tiền (Transfer…list…xlsx) → từng lệnh: người thụ hưởng, số tiền, phí. Không dùng AI. */
+  @Post('transfers')
+  @UseInterceptors(FilesInterceptor('files', 10, { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024, files: 10 } }))
+  async transfers(@UploadedFiles() files: Express.Multer.File[]) {
+    if (!files?.length) throw new BadRequestException('Vui lòng chọn file lệnh chuyển tiền (Excel).');
+    const transfers: TransferOrder[] = [];
+    const errors: string[] = [];
+    for (const file of files) {
+      try {
+        const orders = parseTransferList(await loadUploadedWorkbook(file));
+        if (!orders.length) errors.push(`${uploadedName(file)}: không thấy lệnh chuyển tiền nào (cần cột "Tên người thụ hưởng", "Số tiền giao dịch").`);
+        transfers.push(...orders);
+      } catch (error) {
+        errors.push(`${uploadedName(file)}: ${error instanceof Error ? error.message : 'không đọc được file'}`);
+      }
+    }
+    return { transfers, errors };
+  }
 
   @Post('extract')
   @UseInterceptors(

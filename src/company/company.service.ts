@@ -1,13 +1,14 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import ExcelJS from 'exceljs';
-import { loadUploadedWorkbook } from '../common/excel-file';
+import { loadUploadedWorkbook } from '../core/common/excel-file';
 import { randomUUID } from 'crypto';
 import { promises as fs } from 'fs';
 import * as path from 'path';
 import {
   AccountingRule,
   BankAccount,
+  CatalogItem,
   CatalogObject,
   Company,
   CompanySettings,
@@ -149,6 +150,14 @@ export class CompanyService {
         (item) => item.isNew && !imported.some((other) => sameCode(other.code, item.code)),
       );
       company[key] = [...imported, ...keptNew];
+    });
+  }
+
+  /** Nhập "Danh sách hàng hóa, dịch vụ" (mã, tên, ĐVT chính, ĐVT chuyển đổi); thay toàn bộ danh mục cũ. */
+  async importItems(id: string, file: Express.Multer.File) {
+    const items = this.parseItems(await loadUploadedWorkbook(file));
+    return this.update(id, (company) => {
+      company.items = items;
     });
   }
 
@@ -362,6 +371,40 @@ export class CompanyService {
     return objects;
   }
 
+  private parseItems(workbook: ExcelJS.Workbook): CatalogItem[] {
+    const sheet = workbook.worksheets[0];
+    if (!sheet) throw new BadRequestException('File không có sheet dữ liệu.');
+    let headerRow = 0;
+    const columns: Partial<Record<'code' | 'name' | 'unit' | 'altUnit', number>> = {};
+    for (let rowNumber = 1; rowNumber <= Math.min(sheet.rowCount, 15) && !headerRow; rowNumber += 1) {
+      const found: typeof columns = {};
+      sheet.getRow(rowNumber).eachCell((cell, column) => {
+        const title = cellText(cell);
+        if (/^mã$/i.test(title)) found.code ??= column;
+        else if (/^tên$/i.test(title)) found.name ??= column;
+        else if (/^đơn vị tính( chính)?$/i.test(title)) found.unit ??= column;
+        else if (/^đơn vị chuyển đổi$/i.test(title)) found.altUnit ??= column;
+      });
+      if (found.code && found.name && found.unit) {
+        headerRow = rowNumber;
+        Object.assign(columns, found);
+      }
+    }
+    if (!headerRow) throw new BadRequestException('Không tìm thấy dòng tiêu đề có cột "Mã", "Tên" và "Đơn vị tính chính".');
+    const items: CatalogItem[] = [];
+    for (let rowNumber = headerRow + 1; rowNumber <= sheet.rowCount; rowNumber += 1) {
+      const row = sheet.getRow(rowNumber);
+      const read = (column?: number) => (column ? cellText(row.getCell(column)) : '');
+      const code = read(columns.code);
+      const name = read(columns.name);
+      // Dòng tiêu đề thứ hai (ô gộp) trả lại chữ "Mã" / "Tên" của dòng trên.
+      if (!code || !name || /^mã$/i.test(code) || TOTAL_ROW.test(code) || TOTAL_ROW.test(name)) continue;
+      items.push({ code, name, unit: read(columns.unit), altUnit: read(columns.altUnit) });
+    }
+    if (!items.length) throw new BadRequestException('File không có dòng hàng hóa nào.');
+    return items;
+  }
+
   private async parseLedger(workbook: ExcelJS.Workbook): Promise<LedgerEntry[]> {
     const sheet = workbook.worksheets[0];
     if (!sheet) throw new BadRequestException('File không có sheet dữ liệu.');
@@ -427,6 +470,7 @@ export class CompanyService {
       company.purchases ??= [];
       company.aliases ??= [];
       company.employees ??= [];
+      company.items ??= [];
       company.bankAccounts ??= [];
       company.preferredCodes ??= {};
       return company;

@@ -1,4 +1,4 @@
-import type { VoucherRow } from '../export/export.types';
+import type { VoucherRow } from '../../export/export.types';
 import { byIssueDate, skipInvoice, vatRates } from './purchase-voucher';
 import type { PortalInvoice, PortalLine } from './taxportal.service';
 

@@ -13,7 +13,7 @@ const envFile = path.join(root, '.env');
 const url = fs.existsSync(envFile)
   ? (/^DATABASE_URL=(.*)$/m.exec(fs.readFileSync(envFile, 'utf8'))?.[1] || '').trim().replace(/^"|"$/g, '')
   : '';
-const sql = require('../dist/invoice-sessions/invoice-sessions.sql.js');
+const sql = require('../dist/invoice/invoice-sessions/invoice-sessions.sql.js');
 
 const inv = (shdon, issueDate, extra = {}) => ({ kind: 'purchase', sellerTaxCode: '0101', khmshdon: '1', khhdon: 'C26TAA', shdon, issueDate, ...extra });
 
