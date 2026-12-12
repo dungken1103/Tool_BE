@@ -184,6 +184,68 @@ export class CompanyService {
     });
   }
 
+  /**
+   * Lưu danh mục sửa trực tiếp trên bảng (thay toàn bộ danh sách cùng loại). Dòng đối tượng mới thêm tay (mã chưa có trước đó)
+   * đánh dấu "mới" để xuất ở mục "Đối tượng mới" tạo trong phần mềm kế toán.
+   */
+  async saveList(id: string, kind: string, rows: unknown) {
+    if (!Array.isArray(rows)) throw new BadRequestException('Danh sách không hợp lệ.');
+    const text = (value: unknown) => (typeof value === 'string' ? value : value == null ? '' : String(value)).trim();
+    const objectKinds = { customers: 'CUSTOMER', suppliers: 'SUPPLIER', employees: 'EMPLOYEE' } as const;
+    return this.update(id, (company) => {
+      if (kind in objectKinds) {
+        const objectKind = objectKinds[kind as keyof typeof objectKinds];
+        const key = objectKind === 'CUSTOMER' ? 'customers' : objectKind === 'SUPPLIER' ? 'suppliers' : 'employees';
+        const before = new Map(company[key].map((item) => [item.code.trim().toUpperCase(), item]));
+        const others = (['customers', 'suppliers', 'employees'] as const).filter((other) => other !== key).flatMap((other) => company[other]);
+        const seen = new Set<string>();
+        company[key] = (rows as Record<string, unknown>[]).flatMap((row) => {
+          const code = text(row?.code);
+          const name = text(row?.name);
+          const codeKey = code.toUpperCase();
+          if (!code || !name || seen.has(codeKey)) return [];
+          if (others.some((other) => sameCode(other.code, code))) throw new BadRequestException(`Mã "${code}" đã dùng ở danh mục khác.`);
+          seen.add(codeKey);
+          const old = before.get(codeKey);
+          const entry: CatalogObject = { code, name, address: text(row.address), taxCode: text(row.taxCode), phone: text(row.phone), kind: objectKind };
+          if (old?.isNew) entry.isNew = true;
+          if (old?.createdAt) entry.createdAt = old.createdAt;
+          if (!old && objectKind !== 'EMPLOYEE') {
+            entry.isNew = true;
+            entry.createdAt = new Date().toISOString();
+          }
+          return [entry];
+        });
+        return;
+      }
+      if (kind === 'bank-accounts') {
+        company.bankAccounts = (rows as Record<string, unknown>[])
+          .map((row) => ({ accountNumber: text(row?.accountNumber).replace(/\s+/g, ''), bankName: text(row?.bankName), branch: text(row?.branch), owner: text(row?.owner), status: text(row?.status) }))
+          .filter((account) => account.accountNumber && account.bankName);
+        return;
+      }
+      if (kind === 'sales' || kind === 'purchases') {
+        const entries = (rows as Record<string, unknown>[])
+          .map((row) => {
+            const code = text(row?.code);
+            const total = Number(String(row?.total ?? '').replace(/[^\d.-]/g, ''));
+            return { date: text(row?.date), voucherNo: text(row?.voucherNo), invoiceNo: text(row?.invoiceNo), name: text(row?.name), ...(code ? { code } : {}), total: Number.isFinite(total) ? total : 0 };
+          })
+          .filter((entry) => entry.name || entry.invoiceNo || entry.voucherNo);
+        if (kind === 'sales') company.sales = entries;
+        else company.purchases = entries;
+        return;
+      }
+      if (kind === 'items') {
+        company.items = (rows as Record<string, unknown>[])
+          .map((row) => ({ code: text(row?.code), name: text(row?.name), unit: text(row?.unit), altUnit: text(row?.altUnit) }))
+          .filter((item) => item.code && item.name);
+        return;
+      }
+      throw new BadRequestException('Loại danh sách không hợp lệ.');
+    });
+  }
+
   async saveRules(id: string, rules: AccountingRule[]) {
     if (!Array.isArray(rules)) throw new BadRequestException('Danh sách quy tắc không hợp lệ.');
     return this.update(id, (company) => {

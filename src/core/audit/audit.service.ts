@@ -11,6 +11,9 @@ export interface AuditEntry {
   entityType?: string | null;
   entityId?: string | null;
   ip?: string | null;
+  /** Địa chỉ MAC / tên máy tra theo IP trong mạng nội bộ (device-lookup.ts); không tra được thì null. */
+  mac?: string | null;
+  device?: string | null;
   success?: boolean;
   /** Chi tiết thêm (không chứa mật khẩu / token). */
   detail?: Record<string, unknown> | null;
@@ -26,6 +29,8 @@ export interface AuditRow {
   entityType: string | null;
   entityId: string | null;
   ip: string | null;
+  mac: string | null;
+  device: string | null;
   success: boolean;
   count: number;
   detail: Record<string, unknown> | null;
@@ -65,6 +70,8 @@ export class AuditService implements OnModuleInit {
           count INTEGER NOT NULL DEFAULT 1,
           detail JSONB
         );
+        ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS mac TEXT;
+        ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS device TEXT;
         CREATE INDEX IF NOT EXISTS audit_logs_at ON audit_logs (at DESC);
         CREATE INDEX IF NOT EXISTS audit_logs_entity ON audit_logs (entity_type, entity_id, at DESC);
         DELETE FROM audit_logs WHERE at < now() - interval '${KEEP_DAYS} days';
@@ -87,24 +94,26 @@ export class AuditService implements OnModuleInit {
         entry.ip ?? null,
         entry.success ?? true,
         entry.detail ? JSON.stringify(entry.detail) : null,
+        entry.mac ?? null,
+        entry.device ?? null,
       ];
       if (options.coalesce) {
         // Cùng người, cùng hành động, cùng đối tượng trong COALESCE_MINUTES phút → cập nhật dòng cũ (giờ sửa cuối, số lần).
         const updated = await this.pool.query(
-          `UPDATE audit_logs SET at = now(), count = count + 1, summary = $3, detail = $7::jsonb
+          `UPDATE audit_logs SET at = now(), count = count + 1, summary = $3, detail = $7::jsonb, ip = $8, mac = $9, device = $10
            WHERE id = (
              SELECT id FROM audit_logs
              WHERE user_id IS NOT DISTINCT FROM $1::integer AND action = $2 AND entity_type IS NOT DISTINCT FROM $4::text
                AND entity_id IS NOT DISTINCT FROM $5::text AND success = $6 AND at > now() - interval '${COALESCE_MINUTES} minutes'
              ORDER BY at DESC LIMIT 1
            )`,
-          [values[0], values[2], values[3], values[4], values[5], values[7], values[8]],
+          [values[0], values[2], values[3], values[4], values[5], values[7], values[8], values[6], values[9], values[10]],
         );
         if (updated.rowCount) return;
       }
       await this.pool.query(
-        `INSERT INTO audit_logs (user_id, user_email, action, summary, entity_type, entity_id, ip, success, detail)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
+        `INSERT INTO audit_logs (user_id, user_email, action, summary, entity_type, entity_id, ip, success, detail, mac, device)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)`,
         values,
       );
     } catch (error) {
@@ -124,7 +133,7 @@ export class AuditService implements OnModuleInit {
     if (filter.action) add('action LIKE $', `${filter.action}%`);
     if (filter.entityType) add('entity_type = $', filter.entityType);
     if (filter.entityId) add('entity_id = $', filter.entityId);
-    if (filter.search) add('(summary ILIKE $ OR user_email ILIKE $)', `%${filter.search}%`);
+    if (filter.search) add('(summary ILIKE $ OR user_email ILIKE $ OR ip ILIKE $ OR mac ILIKE $ OR device ILIKE $)', `%${filter.search}%`);
     params.push(Math.min(Math.max(filter.limit || 200, 1), 1000));
     const { rows } = await this.pool.query(
       `SELECT * FROM audit_logs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY at DESC LIMIT $${params.length}`,
@@ -140,6 +149,8 @@ export class AuditService implements OnModuleInit {
       entityType: row.entity_type,
       entityId: row.entity_id,
       ip: row.ip,
+      mac: row.mac,
+      device: row.device,
       success: row.success,
       count: row.count,
       detail: row.detail,

@@ -108,15 +108,6 @@ export class TaxPortalController {
     return { rows: purchaseRows(job.invoices || [], body || {}) };
   }
 
-  /** Chứng từ bán hàng đa tiền tệ (mẫu MISA AMIS) từ hóa đơn bán ra của lần lấy này. */
-  @Post('sync/:id/sales-voucher')
-  async salesVoucher(@CurrentUser() user: UserView, @Param('id') id: string, @Body() body: SalesOptions, @Res() response: Response) {
-    const job = this.portal.getJob(user.id, id, true) as { invoices?: Parameters<typeof salesRows>[0] };
-    const buffer = await this.exports.salesVoucher(salesRows(job.invoices || [], body || {}));
-    response.set({ 'Content-Type': XLSX_MIME, 'Content-Disposition': 'attachment; filename="Ban_hang_da_tien_te.xlsx"', 'Content-Length': buffer.length });
-    response.end(buffer);
-  }
-
   /** Dòng chứng từ bán hàng dạng JSON để web hiển thị, cho sửa rồi mới xuất file (POST /export/sales-voucher). */
   @Post('sync/:id/sales-rows')
   salesRowsJson(@CurrentUser() user: UserView, @Param('id') id: string, @Body() body: SalesOptions) {

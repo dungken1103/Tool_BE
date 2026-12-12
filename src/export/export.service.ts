@@ -15,7 +15,7 @@ import {
 import { buildStatementReport } from './statement-report';
 import { writeWithArialDefault } from './workbook-text';
 import { AMIS_PURCHASE_TEMPLATE, ASP_PURCHASE_TEMPLATE, SME_NO_STOCK_TEMPLATE, SME_STOCK_TEMPLATE } from './purchase-template';
-import { SALES_COLUMNS, SALES_FILE, SALES_HEADER_ROW } from './sales-template';
+import { SALES_TEMPLATES, salesTemplateRows } from './sales-template';
 import { ExportFormat, VOUCHER_TEMPLATES, VoucherKind, voucherFileName, voucherLabel } from './voucher-templates';
 
 const PURCHASE_TEMPLATES: Partial<Record<ExportFormat, typeof ASP_PURCHASE_TEMPLATE>> = { ASP: ASP_PURCHASE_TEMPLATE, AMIS: AMIS_PURCHASE_TEMPLATE };
@@ -67,16 +67,20 @@ export class ExportService {
     rows.forEach((data, rowIndex) => {
       const row = sheet.getRow(rowIndex + 2);
       columns.forEach((column, columnIndex) => {
-        this.writeCell(row.getCell(columnIndex + 1), { key: column.key, header: column.header, type: column.type || 'text' }, data[column.key]);
+        const cell = row.getCell(columnIndex + 1);
+        this.writeCell(cell, { key: column.key, header: column.header, type: column.type || 'text' }, data[column.key]);
+        // Cột chữ dài (giải thích): tự xuống dòng trong ô.
+        if (column.wrap) cell.alignment = { vertical: 'top', wrapText: true };
       });
     });
     sheet.views = [{ state: 'frozen', ySplit: 1 }];
     return writeWithArialDefault(workbook);
   }
 
-  /** Chứng từ bán hàng đa tiền tệ (mẫu MISA AMIS). */
-  salesVoucher(rows: VoucherRow[]) {
-    return this.fillTemplate(SALES_FILE, SALES_COLUMNS, rows, [], SALES_HEADER_ROW);
+  /** Chứng từ bán hàng theo mẫu của phần mềm đã chọn (ASP, AMIS, SME). */
+  salesVoucher(rows: VoucherRow[], format: ExportFormat) {
+    const template = SALES_TEMPLATES[format];
+    return this.fillTemplate(template.file, template.columns, salesTemplateRows(Array.isArray(rows) ? rows : [], format), [], template.headerRow);
   }
 
   /** Điền dữ liệu vào chính file mẫu: giữ phần tiêu đề, xóa dòng ví dụ, ghi ngay dưới dòng tiêu đề cột với định dạng của dòng ví dụ. */

@@ -4,6 +4,7 @@ import JSZip from 'jszip';
 import { ExportService } from './export.service';
 import { ExportBundle, ObjectRow, SheetColumn, StatementReport, VoucherRow } from './export.types';
 import { NewItem, NewSupplier, itemsWorkbook, suppliersWorkbook } from './catalog-template';
+import { salesFileName } from './sales-template';
 import { VoucherKind, formatOf, voucherFileName } from './voucher-templates';
 
 type VoucherBody = { rows: VoucherRow[]; format?: string };
@@ -67,10 +68,11 @@ export class ExportController {
     sendXlsx(response, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }), 'Mua_hang_trong_nuoc_SME.zip', 'application/zip');
   }
 
-  /** Chứng từ bán hàng đa tiền tệ (AMIS) từ các dòng người dùng đã sửa trên web. */
+  /** Chứng từ bán hàng (ASP / AMIS / SME) từ các dòng người dùng đã sửa trên web. */
   @Post('sales-voucher')
-  async salesVoucher(@Body() body: { rows?: VoucherRow[] }, @Res() response: Response) {
-    sendXlsx(response, await this.exportService.salesVoucher(body?.rows || []), 'Ban_hang_da_tien_te.xlsx');
+  async salesVoucher(@Body() body: { rows?: VoucherRow[]; format?: string }, @Res() response: Response) {
+    const format = formatOf(body?.format);
+    sendXlsx(response, await this.exportService.salesVoucher(body?.rows || [], format), salesFileName(format));
   }
 
   /** Bảng tự do (Tổng hợp / Chi tiết) đúng như đang hiện trên web: cột và dòng do trình duyệt gửi lên. */

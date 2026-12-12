@@ -3,8 +3,10 @@ import { ConfigModule } from '@nestjs/config';
 import { AuditModule } from './core/audit/audit.module';
 import { AuthModule } from './core/auth/auth.module';
 import { CompanyModule } from './company/company.module';
+import { CompareModule } from './compare/compare.module';
 import { DatabaseModule } from './core/database/database.service';
 import { ExportModule } from './export/export.module';
+import { ExtensionsModule } from './core/extensions/extensions.module';
 import { FeaturesModule } from './core/features/features.module';
 import { GeminiModule } from './core/gemini/gemini.module';
 import { InvoiceModule } from './invoice/invoice/invoice.module';
@@ -30,6 +32,8 @@ import { TaxPortalModule } from './invoice/taxportal/taxportal.module';
     SessionsModule,
     TaxPortalModule,
     FeaturesModule,
+    ExtensionsModule,
+    CompareModule,
     LaborModule,
     InvoiceSessionsModule,
   ],

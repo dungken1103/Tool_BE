@@ -115,6 +115,12 @@ export class CompanyController {
     return this.companyService.importLedger(id, kind === 'sales' ? 'SALES' : 'PURCHASES', file);
   }
 
+  /** Lưu danh mục sửa trên bảng: customers, suppliers, employees, bank-accounts, sales, purchases, items. */
+  @Put(':id/lists/:kind')
+  saveList(@Param('id') id: string, @Param('kind') kind: string, @Body() body: { rows: unknown }) {
+    return this.companyService.saveList(id, kind, body?.rows);
+  }
+
   @Put(':id/preferred-codes')
   setPreferredCode(@Param('id') id: string, @Body() body: { nameKey: string; code: string }) {
     return this.companyService.setPreferredCode(id, body?.nameKey, body?.code);

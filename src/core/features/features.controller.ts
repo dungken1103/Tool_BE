@@ -17,6 +17,18 @@ export class FeaturesController {
     return this.features.list();
   }
 
+  /** Card nào hiện cho tài khoản admin (cài ở menu Tính năng). */
+  @Get('admin')
+  listAdmin() {
+    return this.features.listAdmin();
+  }
+
+  @AdminOnly()
+  @Put('admin/:id')
+  setAdmin(@Param('id') id: string, @Body() body: SetVisibleDto) {
+    return this.features.setAdmin(id, body.visible);
+  }
+
   @AdminOnly()
   @Put(':id')
   set(@Param('id') id: string, @Body() body: SetVisibleDto) {

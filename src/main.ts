@@ -5,6 +5,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { AppModule } from './app.module';
 import * as path from 'path';
 import { allHttps, frontendOrigins, isSameOrigin } from './core/common/origins';
+import { ExtensionsService } from './core/extensions/extensions.service';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
@@ -42,6 +43,18 @@ async function bootstrap() {
     next();
   });
 
+  // Tiện ích đồng bộ tự cập nhật: bản admin đẩy lên (zip đã ký) thay cho bản đi kèm web nếu không cũ hơn.
+  const extensions = app.get(ExtensionsService);
+  app.use('/extensions/sync', (request: Request, response: Response, next: NextFunction) => {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return next();
+    extensions.syncUpdateFile(decodeURIComponent(request.path.replace(/^\//, '')))
+      .then((file) => {
+        if (!file) return next();
+        response.setHeader('Cache-Control', 'no-store');
+        response.sendFile(file, { dotfiles: 'deny' });
+      })
+      .catch(next);
+  });
   if (webDist) app.useStaticAssets(webDist);
 
   app.enableCors({

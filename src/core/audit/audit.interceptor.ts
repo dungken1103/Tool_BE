@@ -6,6 +6,7 @@ import { Observable, catchError, from, switchMap, tap, throwError } from 'rxjs';
 import type { AuthRequest, UserView } from '../auth/auth.types';
 import { CompanySnapshot, aliasLabel, countChange, diffById, diffSettings, preview, readCompany, ruleLabel } from './audit-changes';
 import { AuditService } from './audit.service';
+import { describeAgent, lookupDevice } from './device-lookup';
 
 interface Described {
   action: string;
@@ -170,7 +171,6 @@ export function describe(method: string, routePath: string, request: AuthRequest
     case 'POST /tax-portal/sync/:id/cancel': return { action: 'taxportal.cancel', summary: 'Hủy đồng bộ hóa đơn' };
     case 'POST /tax-portal/import': return { action: 'taxportal.import', summary: `Nhập hóa đơn tải từ cổng thuế: ${fileStats(request)} — ${fileNames(request)}` };
     case 'POST /tax-portal/sync/:id/purchase-voucher': return { action: 'taxportal.purchase_voucher', summary: `Xuất file ${download || 'Mua_hang_trong_nuoc.xlsx'} (chứng từ mua hàng)` };
-    case 'POST /tax-portal/sync/:id/sales-voucher': return { action: 'taxportal.sales_voucher', summary: `Xuất file ${download || 'Ban_hang_da_tien_te.xlsx'} (chứng từ bán hàng)` };
     case 'POST /tax-portal/pdf-zip': return { action: 'taxportal.pdf_zip', summary: `Tải gói PDF hóa đơn gốc ${download || 'Hoa_don_PDF_goc.zip'} (${uploads(request).length} tệp PDF)` };
 
     // Không ghi tên / số CCCD vào nhật ký: chỉ số ảnh, số người.
@@ -195,6 +195,11 @@ export function describe(method: string, routePath: string, request: AuthRequest
     case 'PUT /invoice-sessions/settings': return { action: 'invoice_session.settings', summary: `Đặt tự xóa phiên hóa đơn sau ${String(body?.keepDays || '?')} ngày không sửa` };
 
     case 'PUT /features/:id': return { action: 'feature.visibility', summary: `${body?.visible ? 'Hiện' : 'Ẩn'} card "${FEATURE_LABELS[params.id] || params.id}" trên trang chủ`, entityType: 'feature', entityId: params.id };
+
+    case 'POST /extensions/:slot': return { action: 'extension.upload', summary: `Đẩy tệp tiện ích (${params.slot}): ${fileNames(request)}`, entityType: 'extension', entityId: params.slot };
+    case 'DELETE /extensions/:slot': return { action: 'extension.remove', summary: `Bỏ tệp tiện ích đã đẩy (${params.slot})`, entityType: 'extension', entityId: params.slot };
+
+    case 'POST /compare/parse': return { action: 'compare.parse', summary: `Đọc file để so sánh hóa đơn: ${fileNames(request)}` };
 
     case 'POST /keys': return { action: 'key.add', summary: 'Thêm API key Gemini', entityType: 'key' };
     case 'PATCH /keys/:id': return { action: 'key.update', summary: `Sửa API key #${params.id}${body?.status ? ` (${body.status})` : ''}`, entityType: 'key', entityId: params.id };
@@ -239,6 +244,8 @@ export class AuditInterceptor implements NestInterceptor {
         if (!described) return;
         // Đăng nhập / đăng ký: chưa có request.user, lấy người dùng từ kết quả trả về.
         const user = request.user || (success ? (result as UserView | undefined) : undefined);
+        // IP + MAC + tên máy thực hiện (tra trong mạng nội bộ, có bộ nhớ tạm; không tra được thì để trống).
+        const device = await lookupDevice(request.ip);
         await this.audit.record(
           {
             userId: user?.id ?? null,
@@ -247,7 +254,10 @@ export class AuditInterceptor implements NestInterceptor {
             summary: success ? described.summary : `${described.summary} — THẤT BẠI: ${error || 'lỗi'}`,
             entityType: described.entityType ?? null,
             entityId: described.entityId ?? null,
-            ip: request.ip || null,
+            ip: device.ip || null,
+            mac: device.mac,
+            // Tên máy (nếu mạng trả lời) + hệ điều hành · trình duyệt, vd "KETOAN-01 · Windows · Chrome".
+            device: [device.device, describeAgent(request.headers['user-agent'])].filter(Boolean).join(' · ') || null,
             success,
           },
           { coalesce: success && described.coalesce },

@@ -40,9 +40,16 @@ const HEADER_PATTERNS: [Field, RegExp][] = [
   ['direction', /^(loai( giao dich)?|no\/co|d\/c|dr\/cr|type)$/],
   ['amount', /(^so tien$|^amount$|so tien giao dich|transaction amount)/],
   // Tài khoản ngân hàng của BÊN KIA (không phải TK của công ty ở phần đầu trang). Bỏ "mã định danh / virtual account".
-  ['counterName', /^(?!.*(ma dinh danh|virtual)).*(ten tai khoan doi ung|ten tk doi ung|corresponsive name|ten (don vi|nguoi) (thu huong|chuyen|nhan|huong)|ten doi tac|ten tai khoan (nguoi )?(chuyen|nhan|thu huong)|beneficiary name|remitter name|counter ?party name)/],
-  ['counterAccount', /^(?!ten )(?!.*(ma dinh danh|virtual)).*(so tai khoan doi ung|^tai khoan doi ung|so tk doi ung|^tk doi ung|corresponsive account|(so )?(tai khoan|tk) (nguoi )?(chuyen|nhan|thu huong|doi tac)|beneficiary account|remitter account|counter ?party account|account no\.? of (beneficiary|remitter))/],
+  ['counterName', /^(?!.*(ma dinh danh|virtual)).*(ten tai khoan doi ung|ten tk doi ung|^ten doi ung|correspond\w* name|corresponsive name|ten (don vi|nguoi) (thu huong|chuyen|nhan|huong)|ten doi tac|ten tai khoan (nguoi )?(chuyen|nhan|thu huong)|beneficiary name|remitter name|counter ?party name)/],
+  ['counterAccount', /^(?!ten )(?!.*(ma dinh danh|virtual)).*(so tai khoan doi ung|^tai khoan doi ung|so tk doi ung|^tk doi ung|correspond\w* account|corresponsive account|(so )?(tai khoan|tk) (nguoi )?(chuyen|nhan|thu huong|doi tac)|beneficiary account|remitter account|counter ?party account|account no\.? of (beneficiary|remitter))/],
 ];
+
+/** Tên bên kia trong ô: bỏ dòng quốc gia ("…Viet Nam") và tiền tố "VND-TGTT-" ngân hàng tự thêm. */
+function cleanCounterName(raw: string): string {
+  const lines = raw.split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length > 1 && /^(viet ?nam|vn)$/i.test(plain(lines[lines.length - 1]))) lines.pop();
+  return lines.join(' ').replace(/\s+/g, ' ').replace(/^VND-TGTT-/i, '').trim();
+}
 
 /** Ô trong ExcelJS → chữ (kể cả công thức, rich text, ô gộp trống). */
 function cellText(cell: ExcelJS.Cell): string {
@@ -303,10 +310,21 @@ function parseSheet(sheet: ExcelJS.Worksheet): ParsedStatement | null {
       balance,
       uncertainFields: [],
       ...(columns.has('counterAccount') && cellText(cell(row, 'counterAccount')) ? { counterAccount: cellText(cell(row, 'counterAccount')).replace(/\s+/g, '') } : {}),
-      ...(columns.has('counterName') && cellText(cell(row, 'counterName')) ? { counterName: cellText(cell(row, 'counterName')).replace(/\s+/g, ' ') } : {}),
+      ...(columns.has('counterName') && cellText(cell(row, 'counterName')) ? { counterName: cleanCounterName(cell(row, 'counterName').text) } : {}),
     });
   }
   if (!transactions.length) return null;
+
+  // Dòng phí đi kèm giao dịch (cùng ngày, cùng diễn giải, ngay dưới) bỏ trống bên kia → lấy của dòng chính.
+  for (let index = 1; index < transactions.length; index += 1) {
+    const previous = transactions[index - 1];
+    const current = transactions[index];
+    if (current.counterName || !previous.counterName) continue;
+    if (current.transactionDate === previous.transactionDate && current.description === previous.description) {
+      current.counterName = previous.counterName;
+      if (previous.counterAccount && !current.counterAccount) current.counterAccount = previous.counterAccount;
+    }
+  }
 
   // Ngân hàng xuất mới nhất trước → đảo lại theo thời gian.
   const time = (value: string) => {

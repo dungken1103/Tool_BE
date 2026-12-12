@@ -42,7 +42,10 @@ export function salesRows(invoices: PortalInvoice[], options: SalesOptions): Vou
     const header: VoucherRow = {
       paymentMethod: options.paymentMethod || 'Chưa thu tiền',
       withStockOut: stockOut ? 'Có' : 'Không',
+      saleType: 'Bán hàng hóa trong nước',
       withInvoice: 'Có',
+      // Ký tự thứ 4 của ký hiệu là "M" (vd C26M…) = hóa đơn khởi tạo từ máy tính tiền.
+      cashRegister: invoice.khhdon?.charAt(3).toUpperCase() === 'M' ? 'Có' : 'Không',
       invoiceMade: 'Đã lập',
       postingDate: invoice.issueDate,
       documentDate: invoice.issueDate,
@@ -53,6 +56,7 @@ export function salesRows(invoices: PortalInvoice[], options: SalesOptions): Vou
       invoiceNo: /^\d+$/.test(invoice.shdon) ? invoice.shdon.padStart(8, '0') : invoice.shdon,
       invoiceDate: invoice.issueDate,
       customerCode: options.customerCodes?.[(invoice.buyerTaxCode || '').replace(/\D/g, '')] || '',
+      customerName: buyer,
       address: invoice.extra?.buyerAddress || '',
       taxCode: invoice.buyerTaxCode,
       description: `Bán hàng ${buyer}`.trim(),
@@ -92,7 +96,10 @@ export function salesRows(invoices: PortalInvoice[], options: SalesOptions): Vou
         discount,
         discountConverted: converted(discount),
         discountAccount: discount ? options.discountAccount || '5211' : '',
-        vatRate: rates.vatRate ?? rates.otherTaxRate,
+        // KCT / KKKNT / KHAC ghi đúng chữ trong danh sách của mẫu; thuế suất khác nằm ở cột riêng.
+        vatRate: rates.vatRate ?? (rates.otherTaxRate !== null ? 'KHAC' : /KCT/i.test(line?.vatRate || '') ? 'KCT' : /KKK?NT/i.test(line?.vatRate || '') ? 'KKKNT' : null),
+        otherTaxRate: rates.otherTaxRate,
+        tradeDiscount: 'Không',
         vatAmount,
         vatConverted: converted(vatAmount),
         vatAccount: vatAmount ? VAT_ACCOUNT : '',

@@ -155,9 +155,11 @@ export async function buildStatementReport(report: StatementReport) {
     put(detail, `I${row}`, transaction.description, { ...base, align: 'left' });
     if (withBeneficiary) put(detail, `J${row}`, transaction.beneficiary || '', { ...base, align: 'left' });
     detail.getRow(row).height = 24;
-    detail.getCell(`E${row}`).dataValidation = {
-      type: 'list', allowBlank: true, showErrorMessage: false, formulae: [`"${report.categories.join(',')}"`],
-    };
+    const choices = (transaction.debit || 0) > 0 && !(transaction.credit || 0) ? report.paymentCategories : report.receiptCategories;
+    const list = (choices?.length ? choices : report.categories).join(',');
+    if (list.length <= 255) {
+      detail.getCell(`E${row}`).dataValidation = { type: 'list', allowBlank: true, showErrorMessage: false, formulae: [`"${list}"`] };
+    }
   });
 
   const totalDebit = transactions.reduce((sum, item) => sum + (item.debit || 0), 0);

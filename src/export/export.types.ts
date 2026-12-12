@@ -16,6 +16,7 @@ export interface SheetColumn {
   header: string;
   type?: ColumnType;
   width?: number;
+  wrap?: boolean;
 }
 
 /** Dòng dữ liệu đã dựng sẵn ở frontend, key theo `TemplateColumn.key`. */
@@ -56,6 +57,9 @@ export interface StatementReport {
   openingBalance: number | null;
   /** Các nhóm "Phân loại GD", theo thứ tự hiển thị ở sheet tổng hợp. */
   categories: string[];
+  /** Danh sách chọn riêng cho dòng thu / dòng chi (Excel giới hạn 255 ký tự cho cả danh sách). Thiếu → dùng `categories`. */
+  receiptCategories?: string[];
+  paymentCategories?: string[];
   transactions: StatementReportTransaction[];
 }
 
