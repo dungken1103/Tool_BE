@@ -1,10 +1,14 @@
 import { byIssueDate } from './purchase-voucher';
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { DatabaseService } from '../../core/database/database.service';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { XMLParser } from 'fast-xml-parser';
 import { randomUUID } from 'crypto';
 import { loadUploadedWorkbook } from '../../core/common/excel-file';
+import { solveCaptchaSvg } from './captcha-solver';
+import { SessionInvoice, mergeWithChanges } from '../invoice-sessions/invoice-session.logic';
+import { isRunnerProgress, runnerVerdict } from './runner-watch';
 
 /**
  * Lấy hóa đơn điện tử từ cổng hoadondientu.gdt.gov.vn bằng tài khoản người nộp thuế của chính người dùng.
@@ -18,6 +22,27 @@ const BASE = 'https://hoadondientu.gdt.gov.vn/api';
 const PAGE_SIZE = 50;
 const REQUEST_GAP_MS = 250;
 const JOB_TTL_MS = 3 * 60 * 60 * 1000;
+/**
+ * Số lượt lấy hóa đơn được chạy CÙNG LÚC trên máy chủ (hàng chờ). Còn chỗ thì chạy ngay (song song);
+ * hết chỗ thì xếp hàng, người đang chạy xong mới tới người kế. Đặt số qua biến môi trường TAX_PORTAL_MAX_CONCURRENT,
+ * mặc định 2 (số lượng người tính sau — một IP văn phòng dồn nhiều phiên dễ bị cổng chặn).
+ */
+const MAX_CONCURRENT = Math.max(1, Number(process.env.TAX_PORTAL_MAX_CONCURRENT) || 2);
+/** Máy chạy (trang "Máy chạy hóa đơn" trong Chrome trên máy chủ) hỏi việc ~10 giây/lần: quá 3 phút không hỏi = đang tắt
+ * (tab ẩn bị Chrome làm chậm hẹn giờ tới 1 lần / phút nên để dư). */
+const RUNNER_ONLINE_MS = 3 * 60_000;
+// Lượt máy chạy mất liên lạc (RUNNER_LOST_MS 10 phút) / kẹt không tiến triển (RUNNER_STALL_MS 40 phút) / quá giờ
+// (RUNNER_MAX_RUN_MS 12 giờ) → báo lỗi, nhả hàng: xem runner-watch.ts (lý do chọn từng giá trị ghi ở đó).
+/**
+ * Lấy danh sách gọi thẳng cổng: tối đa chừng này trang / tháng / loại (50 hóa đơn/trang → 20.000 hóa đơn).
+ * Cổng lỗi trả mãi cùng "state" thì không lặp vô hạn.
+ */
+const MAX_LIST_PAGES = 400;
+/** Lượt đang chờ / đang chạy được giữ tối đa 24 giờ (chạy qua đêm); lượt đã xong giữ JOB_TTL_MS. */
+const ACTIVE_TTL_MS = 24 * 60 * 60_000;
+
+/** Việc giao cho máy chạy: thông số + MẬT KHẨU (chỉ trong RAM, giao xong là xóa). */
+interface RunnerTask { password: string; kinds: InvoiceKind[]; from: string; to: string; check: string }
 
 export type InvoiceKind = 'purchase' | 'sold';
 
@@ -124,6 +149,12 @@ export interface PortalInvoiceExtra {
   /** Hóa đơn liên quan: "Mẫu/Ký hiệu/Số ngày …" và ghi chú lý do thay thế / điều chỉnh. */
   relatedRef?: string;
   relatedNote?: string;
+  /** Hóa đơn gốc tách sẵn từng phần (TTHDLQuan) để nối hóa đơn thay thế / điều chỉnh với hóa đơn gốc trong phiên. */
+  relationType?: 1 | 2;
+  relatedKhmshdon?: string;
+  relatedKhhdon?: string;
+  relatedShdon?: string;
+  relatedDate?: string;
 }
 
 export interface PortalInvoice {
@@ -151,29 +182,55 @@ export interface PortalInvoice {
   lines: PortalLine[];
   detailError?: string;
   hasXml?: boolean;
+  /** Đã lấy chi tiết ở màn "Xem hóa đơn" của cổng (không có XML) — kể cả hóa đơn không có dòng hàng nào. */
+  detailFetched?: boolean;
   extra?: PortalInvoiceExtra;
   /** Theo file danh sách của cổng (nguyên văn). */
   statusText?: string;
   checkText?: string;
   feeTotal?: number | null;
+  /** Chỉ đọc từ file XML, không có dòng danh sách của cổng → trạng thái / kết quả kiểm tra là suy ra, không phải của cổng. */
+  fromXmlOnly?: boolean;
 }
 
 export interface PortalJob {
   id: string;
   ownerId: number;
-  status: 'RUNNING' | 'DONE' | 'FAILED' | 'CANCELLED';
+  status: 'QUEUED' | 'RUNNING' | 'DONE' | 'FAILED' | 'CANCELLED';
   phase: string;
   done: number;
   total: number;
   invoices: PortalInvoice[];
+  /**
+   * Dòng chỉ-danh-sách: hóa đơn phiên đã có XML nên tiện ích không tải lại, chỉ gửi dòng danh sách cổng (trạng thái mới…).
+   * Không nằm trong invoices (bảng không hiện như hóa đơn mới); khi lưu vào phiên chỉ cập nhật các trường so sánh.
+   */
+  listOnly?: PortalInvoice[];
   errors: string[];
   error?: string;
   createdAt: number;
+  /** Lúc thật sự bắt đầu chạy (ra khỏi hàng chờ) — để ước tính và hiển thị. */
+  startedAt?: number;
+  /** Mã đăng nhập cổng của RIÊNG lượt này (mật khẩu đổi thành token xong là bỏ; token KHÔNG lộ ra view). */
+  token?: string;
+  /** Tài khoản cổng (MST) + tên công ty + người đẩy — để hiện trong danh sách hàng chờ cho mọi nhân viên. */
+  username?: string;
+  companyName?: string;
+  submittedBy?: string;
+  /** Phiên để lưu kết quả về (máy chủ tự lưu khi xong, không cần trình duyệt nhân viên mở). */
+  companyId?: string;
+  year?: number;
   /** "Từ ngày … đến ngày …" cho tiêu đề bảng kê (chung / riêng từng loại theo file danh sách). */
   period?: string;
   periods?: Partial<Record<InvoiceKind, string>>;
   /** invoice.xml theo khóa hóa đơn (khi có chọn tải XML). */
   xml: Map<string, Buffer>;
+  /** Lượt do máy chạy (Chrome thật + tiện ích trên máy chủ) làm, không gọi thẳng cổng. */
+  runner?: boolean;
+  /** Lần cuối máy chạy báo về lượt này. */
+  lastSeen?: number;
+  /** Lần cuối lượt máy chạy có tiến triển (dòng tiến độ đổi / thêm hóa đơn) — để cắt lượt kẹt (runner-watch.ts). */
+  lastProgressAt?: number;
 }
 
 interface PortalSession {
@@ -246,6 +303,72 @@ export const invoiceKey = (invoice: Pick<PortalInvoice, 'sellerTaxCode' | 'khmsh
 export class TaxPortalService {
   private readonly sessions = new Map<number, PortalSession>();
   private readonly jobs = new Map<string, PortalJob>();
+  // Hàng chờ lấy hóa đơn: running = các lượt đang chạy; waiting = id các lượt đang xếp hàng (đúng thứ tự tới trước chạy trước);
+  // starters = việc chạy thật của từng lượt (giữ lại để khi tới lượt thì gọi).
+  private readonly running = new Set<string>();
+  private readonly waiting: string[] = [];
+  private readonly starters = new Map<string, () => Promise<void>>();
+  private readonly runnerTasks = new Map<string, RunnerTask>();
+  /** Hóa đơn đã có XML mà máy chạy đã gửi về, theo lượt (để lần chạy lại bỏ qua): id lượt → loại → khóa. */
+  private readonly runnerKeys = new Map<string, Record<InvoiceKind, Set<string>>>();
+  private runnerSeenAt = 0;
+  /** Số hóa đơn phiên công ty đã có XML lúc máy chạy nhận lượt (để job.done chỉ đếm phần lấy thêm). */
+  private readonly runnerBase = new Map<string, number>();
+  /** Xong một lượt (có công ty + năm) → tự lưu kết quả vào phiên. InvoiceSessionsService đăng ký hàm này lúc bật máy
+   * (dùng callback thay vì import trực tiếp để tránh phụ thuộc vòng). */
+  private onJobComplete?: (job: PortalJob) => Promise<void>;
+  setCompletionHandler(handler: (job: PortalJob) => Promise<void>) {
+    this.onJobComplete = handler;
+  }
+  /** Hóa đơn đã có XML trong phiên công ty-năm (khóa MST|ký hiệu|số theo loại) — đăng ký giống onJobComplete. */
+  private sessionKeys?: (companyId: string, year: number) => Promise<{ purchase: string[]; sold: string[] }>;
+  setSessionKeysHandler(handler: (companyId: string, year: number) => Promise<{ purchase: string[]; sold: string[] }>) {
+    this.sessionKeys = handler;
+  }
+
+  constructor(private readonly database: DatabaseService) {}
+
+  // ---------- chế độ lấy hóa đơn ----------
+  // Hai chế độ, admin chuyển: 'client' = mở trình duyệt trên máy nhân viên (tiện ích); 'server' = máy chủ tự chạy.
+  // Mặc định 'client' (cách đã chạy ổn) vì chế độ máy chủ còn phải thử tài khoản thật xem cổng có chặn (F5) không.
+
+  async getSyncMode(): Promise<'client' | 'server'> {
+    try {
+      const { rows } = await this.database.pool.query<{ value: string }>(`SELECT value FROM app_settings WHERE key = 'invoiceSyncMode'`);
+      return rows[0]?.value === 'server' ? 'server' : 'client';
+    } catch {
+      return 'client'; // bảng chưa dựng xong lúc khởi động → mặc định an toàn
+    }
+  }
+
+  // Cách MÁY CHẠY HÓA ĐƠN lấy dữ liệu, admin chuyển: 'xml' = tải file XML (mặc định, như cũ);
+  // 'detail' = chỉ xem chi tiết hóa đơn (nhanh hơn, cổng ít chặn hơn, nhưng KHÔNG có file XML gốc).
+  async getFetchMode(): Promise<'xml' | 'detail'> {
+    try {
+      const { rows } = await this.database.pool.query<{ value: string }>(`SELECT value FROM app_settings WHERE key = 'invoiceFetchMode'`);
+      return rows[0]?.value === 'detail' ? 'detail' : 'xml';
+    } catch {
+      return 'xml';
+    }
+  }
+
+  async setFetchMode(value: unknown): Promise<{ mode: 'xml' | 'detail' }> {
+    const mode = value === 'detail' ? 'detail' : 'xml';
+    await this.database.pool.query(
+      `INSERT INTO app_settings (key, value) VALUES ('invoiceFetchMode', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [mode],
+    );
+    return { mode };
+  }
+
+  async setSyncMode(value: unknown): Promise<{ mode: 'client' | 'server' }> {
+    const mode = value === 'server' ? 'server' : 'client';
+    await this.database.pool.query(
+      `INSERT INTO app_settings (key, value) VALUES ('invoiceSyncMode', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [mode],
+    );
+    return { mode };
+  }
 
   // ---------- đăng nhập ----------
 
@@ -279,7 +402,7 @@ export class TaxPortalService {
 
   // ---------- lấy hóa đơn ----------
 
-  startSync(ownerId: number, input: { kinds?: InvoiceKind[]; from?: string; to?: string; details?: boolean; xml?: boolean }) {
+  startSync(ownerId: number, input: { kinds?: InvoiceKind[]; from?: string; to?: string; details?: boolean; xml?: boolean; check?: string }) {
     const session = this.session(ownerId, true)!;
     const kinds = (input.kinds || []).filter((kind): kind is InvoiceKind => kind === 'purchase' || kind === 'sold');
     if (!kinds.length) throw new BadRequestException('Chọn hóa đơn mua vào và / hoặc bán ra.');
@@ -289,15 +412,107 @@ export class TaxPortalService {
     if ((to.getTime() - from.getTime()) / 86400000 > 366) throw new BadRequestException('Mỗi lần lấy tối đa 12 tháng.');
     this.cleanup();
     const job: PortalJob = {
-      id: randomUUID(), ownerId, status: 'RUNNING', phase: 'Đang lấy danh sách hóa đơn…', done: 0, total: 0,
+      id: randomUUID(), ownerId, status: 'QUEUED', phase: 'Đang xếp hàng chờ tới lượt…', done: 0, total: 0,
       invoices: [], errors: [], createdAt: Date.now(), xml: new Map(),
     };
+    job.token = session.token;
+    job.username = session.username;
     this.jobs.set(job.id, job);
-    void this.runSync(job, session, kinds, from, to, input.details !== false, !!input.xml).catch((error) => {
-      job.status = 'FAILED';
-      job.error = error instanceof Error ? error.message : 'Lỗi không xác định khi lấy hóa đơn.';
-    });
+    // Vào hàng chờ: còn chỗ thì chạy ngay, hết chỗ thì đợi người trước xong.
+    this.enqueue(job, () => this.runSync(job, kinds, from, to, input.details !== false, !!input.xml, str(input.check) || 'all'));
     return this.view(job);
+  }
+
+  /**
+   * Nhân viên đẩy từ máy mình: MST + tên công ty + MẬT KHẨU + khoảng ngày. Máy chủ tự giải captcha, đăng nhập
+   * ngay để đổi lấy mã đăng nhập (token) rồi BỎ mật khẩu — không lưu. Token gắn theo từng lượt nên một người
+   * đẩy được nhiều công ty. Lượt vào hàng chờ như startSync.
+   */
+  async pushSync(
+    user: { id: number; name?: string },
+    input: { username?: string; password?: string; companyName?: string; companyId?: string; year?: number; kinds?: InvoiceKind[]; from?: string; to?: string; details?: boolean; xml?: boolean; check?: string },
+  ) {
+    if ((await this.getSyncMode()) !== 'server') {
+      throw new ForbiddenException('Chế độ "máy chủ tự lấy" đang tắt. Dùng tiện ích trên máy, hoặc nhờ quản trị bật chế độ máy chủ.');
+    }
+    const username = str(input.username);
+    const password = str(input.password);
+    if (!username || !password) throw new BadRequestException('Nhập tài khoản (MST) và mật khẩu cổng thuế.');
+    const kinds = (input.kinds || []).filter((kind): kind is InvoiceKind => kind === 'purchase' || kind === 'sold');
+    if (!kinds.length) throw new BadRequestException('Chọn hóa đơn mua vào và / hoặc bán ra.');
+    const from = this.parseDay(input.from);
+    const to = this.parseDay(input.to);
+    if (!from || !to || from > to) throw new BadRequestException('Khoảng ngày không hợp lệ.');
+    if ((to.getTime() - from.getTime()) / 86400000 > 366) throw new BadRequestException('Mỗi lần lấy tối đa 12 tháng.');
+    if (!/^\d{10}(-\d{3})?$/.test(username)) throw new BadRequestException('Tài khoản HĐĐT phải là MST (10 số, chi nhánh thêm -3 số) — có thể trình duyệt đã tự điền email vào ô này.');
+    if (!str(input.companyId) || !Number.isInteger(input.year)) throw new BadRequestException('Chọn công ty (và năm) để máy chủ lưu kết quả vào phiên.');
+    // Cổng chặn đăng nhập gọi thẳng từ chương trình (F5, thử 15/12/2026) → KHÔNG đăng nhập ở đây.
+    // Lượt xếp hàng chờ MÁY CHẠY: trang web mở trong Chrome thật trên máy chủ (có tiện ích đồng bộ) nhận về chạy
+    // y như nhân viên bấm Đồng bộ. Mật khẩu chỉ nằm trong RAM tới lúc giao cho máy chạy, giao xong là xóa.
+    this.cleanup();
+    const job: PortalJob = {
+      id: randomUUID(), ownerId: user.id, status: 'QUEUED', phase: '', done: 0, total: 0,
+      invoices: [], errors: [], createdAt: Date.now(), xml: new Map(), runner: true, lastSeen: Date.now(),
+      username, companyName: str(input.companyName) || undefined, submittedBy: str(user.name) || undefined,
+      companyId: str(input.companyId), year: input.year,
+    };
+    job.phase = this.runnerOnline() ? 'Đang xếp hàng chờ máy chạy…' : 'Đang chờ — máy chạy trên máy chủ chưa bật (nhờ quản trị mở trang "Máy chạy hóa đơn").';
+    this.jobs.set(job.id, job);
+    this.runnerTasks.set(job.id, { password, kinds, from: str(input.from), to: str(input.to), check: str(input.check) || 'all' });
+    this.waiting.push(job.id);
+    return this.view(job);
+  }
+
+  /** Tự lấy captcha + giải + đăng nhập; trả token. Mật khẩu chỉ dùng tại đây, không giữ lại. */
+  private async loginAutoCaptcha(username: string, password: string): Promise<string> {
+    let lastMessage = '';
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const cap = await this.request<{ key: string; content: string }>('GET', '/captcha');
+      const cvalue = solveCaptchaSvg(cap.content);
+      if (!cvalue) { lastMessage = 'Captcha có chữ lạ'; continue; } // thử captcha khác
+      try {
+        const data = await this.request<{ token?: string; message?: string }>('POST', '/security-taxpayer/authenticate', {
+          body: { username, password, cvalue, ckey: cap.key },
+        });
+        if (data?.token) return data.token;
+        lastMessage = data?.message || 'Cổng thuế không trả về mã đăng nhập';
+        if (/captcha|mã kiểm tra/i.test(lastMessage)) continue; // sai captcha → thử lại
+        break; // sai tài khoản / mật khẩu → dừng
+      } catch (error) {
+        lastMessage = error instanceof Error ? error.message : String(error);
+        if (/captcha|mã kiểm tra/i.test(lastMessage)) continue;
+        throw error instanceof BadRequestException ? error : new BadRequestException(lastMessage);
+      }
+    }
+    throw new BadRequestException(`Đăng nhập cổng thuế không thành công: ${lastMessage || 'thử lại captcha nhiều lần vẫn lỗi'}.`);
+  }
+
+  /** Danh sách hàng chờ cho MỌI nhân viên thấy: lượt đang chạy + đang chờ (không kèm mật khẩu / hóa đơn). */
+  queueList() {
+    this.cleanup();
+    const active = [...this.jobs.values()].filter((job) => job.status === 'RUNNING' || job.status === 'QUEUED');
+    // Đang chạy trước (theo lúc bắt đầu), rồi đang chờ (đúng thứ tự hàng).
+    const rank = (job: PortalJob) => (job.status === 'RUNNING' ? -1 : this.waiting.indexOf(job.id));
+    active.sort((a, b) => rank(a) - rank(b));
+    return {
+      runningCount: this.running.size,
+      waitingCount: this.waiting.length,
+      maxConcurrent: MAX_CONCURRENT,
+      runnerOnline: this.runnerOnline(),
+      jobs: active.map((job) => ({
+        id: job.id,
+        companyName: job.companyName || '',
+        username: job.username || '',
+        submittedBy: job.submittedBy || '',
+        status: job.status,
+        queueAhead: job.status === 'QUEUED' ? Math.max(0, this.waiting.indexOf(job.id)) : undefined,
+        phase: job.phase,
+        done: job.done,
+        total: job.total,
+        createdAt: new Date(job.createdAt).toISOString(),
+        startedAt: job.startedAt ? new Date(job.startedAt).toISOString() : undefined,
+      })),
+    };
   }
 
   getJob(ownerId: number, id: string, withInvoices = true) {
@@ -306,8 +521,9 @@ export class TaxPortalService {
 
   /** Hóa đơn + XML gốc của một lượt (để gộp vào phiên hóa đơn). */
   rawJob(ownerId: number, id: string) {
-    const { invoices, xml, period, periods } = this.job(ownerId, id);
-    return { invoices, xml, period, periods };
+    const { invoices, listOnly, xml, period, periods } = this.job(ownerId, id);
+    // listOnly: dòng chỉ-danh-sách (hóa đơn phiên đã có XML) — gộp vào phiên chỉ cập nhật trạng thái… và ghi lịch sử.
+    return { invoices, listOnly, xml, period, periods };
   }
 
   /**
@@ -334,11 +550,202 @@ export class TaxPortalService {
 
   cancel(ownerId: number, id: string) {
     const job = this.job(ownerId, id);
-    if (job.status === 'RUNNING') job.status = 'CANCELLED';
+    if (job.status === 'QUEUED') {
+      // Đang xếp hàng mà hủy: rút khỏi hàng, nhường chỗ cho người sau.
+      this.dequeue(id);
+      job.status = 'CANCELLED';
+      job.phase = 'Đã hủy khi đang chờ.';
+    } else if (job.status === 'RUNNING') {
+      job.status = 'CANCELLED'; // runSync tự dừng ở mốc kiểm tra kế tiếp; chỗ chạy được nhả khi nó kết thúc.
+    }
     return this.view(job);
   }
 
-  private async runSync(job: PortalJob, session: PortalSession, kinds: InvoiceKind[], from: Date, to: Date, details: boolean, xml: boolean) {
+  /**
+   * Quản trị viên DỪNG một lượt bất kỳ trong hàng (kẹt / nghẽn hàng). Đang chờ: rút khỏi hàng.
+   * Đang chạy ở máy chạy: nhả chỗ chạy NGAY cho lượt sau; máy chạy nhận 'cancelled' ở nhịp báo kế tiếp → tự bấm Dừng, đóng cửa sổ cổng.
+   * Đang chạy trên máy chủ: runSync tự dừng ở mốc kiểm tra kế tiếp.
+   */
+  adminStop(id: string) {
+    const job = this.jobs.get(id);
+    if (!job) throw new NotFoundException('Không tìm thấy lượt (có thể đã xong / hết hạn).');
+    if (job.status !== 'QUEUED' && job.status !== 'RUNNING') return this.view(job);
+    const reason = 'Quản trị viên đã dừng lượt này.';
+    if (job.status === 'QUEUED') this.dequeue(id);
+    job.status = 'CANCELLED';
+    job.error = reason;
+    job.phase = reason;
+    if (job.runner) {
+      this.running.delete(id);
+      this.runnerKeys.delete(id); this.runnerBase.delete(id);
+    }
+    this.pump();
+    return this.view(job);
+  }
+
+  // ---------- hàng chờ ----------
+
+  /** Xếp một lượt vào hàng chờ rồi chạy nếu còn chỗ. */
+  private enqueue(job: PortalJob, starter: () => Promise<void>) {
+    this.starters.set(job.id, starter);
+    this.waiting.push(job.id);
+    this.pump();
+  }
+
+  /** Lấp đầy các chỗ trống bằng những lượt đang chờ (tới trước chạy trước). */
+  private pump() {
+    for (const id of [...this.waiting]) {
+      if (this.running.size >= MAX_CONCURRENT) break;
+      const job = this.jobs.get(id);
+      if (job?.runner && job.status === 'QUEUED') continue; // máy chạy tự nhận
+      const index = this.waiting.indexOf(id);
+      if (index >= 0) this.waiting.splice(index, 1);
+      const starter = this.starters.get(id);
+      this.starters.delete(id);
+      if (!job || !starter || job.status !== 'QUEUED') continue; // đã hủy / hết hạn khi còn chờ
+      this.launch(job, starter);
+    }
+  }
+
+  // ---------- máy chạy: Chrome thật + tiện ích đồng bộ trên máy chủ ----------
+
+  private runnerOnline() {
+    return Date.now() - this.runnerSeenAt < RUNNER_ONLINE_MS;
+  }
+
+  private runnerJob(id: string) {
+    const job = this.jobs.get(id);
+    if (!job || !job.runner) throw new NotFoundException('Không tìm thấy lượt (có thể đã hết hạn).');
+    this.runnerSeenAt = Date.now();
+    job.lastSeen = Date.now();
+    return job;
+  }
+
+  /** Có lượt chờ máy chạy mà máy chạy đang tắt → trình canh trên máy chủ nên mở Chrome. */
+  runnerNeed() {
+    this.cleanup();
+    const waiting = this.waiting.some((id) => this.jobs.get(id)?.runner && this.runnerTasks.has(id));
+    return { need: waiting && !this.runnerOnline(), waiting, runnerOnline: this.runnerOnline() };
+  }
+
+  /** Máy chạy hỏi việc: giao lượt chờ lâu nhất (kèm mật khẩu — xóa khỏi máy chủ ngay sau khi giao). */
+  async runnerClaim() {
+    this.runnerSeenAt = Date.now();
+    this.cleanup();
+    for (const id of this.waiting) {
+      const job = this.jobs.get(id);
+      const task = this.runnerTasks.get(id);
+      if (!job || !task || !job.runner || job.status !== 'QUEUED') continue;
+      this.dequeue(id); // cũng xóa mật khẩu khỏi runnerTasks
+      this.running.add(id);
+      job.status = 'RUNNING';
+      job.startedAt = Date.now();
+      job.lastSeen = Date.now();
+      job.lastProgressAt = Date.now();
+      job.phase = 'Máy chạy đã nhận, đang mở cổng thuế…';
+      // Bắt đầu từ các hóa đơn phiên công ty ĐÃ có XML (lượt trước, người khác lấy…) → máy chạy bỏ qua, chỉ lấy phần thiếu.
+      const keys = { purchase: new Set<string>(), sold: new Set<string>() };
+      if (this.sessionKeys && job.companyId && job.year != null) {
+        try {
+          const have = await this.sessionKeys(job.companyId, job.year);
+          for (const key of have.purchase) keys.purchase.add(key);
+          for (const key of have.sold) keys.sold.add(key);
+        } catch { /* không đọc được phiên → lấy lại hết, như trước */ }
+      }
+      this.runnerKeys.set(id, keys);
+      this.runnerBase.set(id, keys.purchase.size + keys.sold.size);
+      job.done = 0;
+      return { job: { id, username: job.username || '', companyName: job.companyName || '', ...task }, skip: this.runnerSkip(id) };
+    }
+    return { job: null };
+  }
+
+  /** Máy chạy báo tiến độ (cũng là "còn sống"); trả cancelled = người đẩy đã bấm hủy. */
+  runnerProgress(id: string, input: { phase?: string; done?: number; total?: number }) {
+    const job = this.runnerJob(id); // làm mới lastSeen TRƯỚC khi xét → máy chạy đang báo thì không bị coi là mất liên lạc
+    this.cleanup(); // nhịp báo sống cũng là lúc xét lượt kẹt / quá giờ (kể cả của chính lượt này)
+    if (job.status === 'RUNNING') {
+      if (typeof input?.phase === 'string' && input.phase.trim()) {
+        const phase = input.phase.trim().slice(0, 300);
+        if (isRunnerProgress(job.phase, phase, job.done, job.done)) job.lastProgressAt = Date.now();
+        job.phase = phase;
+      }
+      if (Number.isFinite(input?.total)) job.total = Number(input.total);
+    }
+    // reason: lý do máy chủ đã cắt lượt (kẹt / quá giờ / mất liên lạc) để máy chạy ghi vào lịch sử.
+    return { cancelled: job.status !== 'RUNNING', reason: job.status === 'RUNNING' ? undefined : job.error };
+  }
+
+  /**
+   * Máy chạy gửi hóa đơn vừa lấy (giống trang Hóa đơn điện tử gửi lên /import) → đọc như thường rồi LƯU NGAY vào phiên
+   * công ty (tắt giữa chừng vẫn giữ phần đã lấy). Trả các khóa hóa đơn đã có XML để lần chạy lại bỏ qua.
+   */
+  async runnerImport(id: string, files: { name: string; buffer: Buffer; kind?: InvoiceKind }[]) {
+    const job = this.runnerJob(id);
+    if (!files.length) return { skip: this.runnerSkip(id), saved: job.done };
+    const read = await this.importFiles(job.ownerId, files);
+    const temp = this.jobs.get(read.id as string);
+    this.jobs.delete(read.id as string);
+    if (!temp) return { skip: this.runnerSkip(id), saved: job.done };
+    if (this.onJobComplete) await this.onJobComplete({ ...temp, ownerId: job.ownerId, companyId: job.companyId, year: job.year });
+    const keys = this.runnerKeys.get(id);
+    for (const invoice of temp.invoices) {
+      if (!temp.xml.has(invoiceKey(invoice)) || !keys) continue;
+      keys[invoice.kind].add(`${invoice.sellerTaxCode}|${invoice.khhdon}|${invoice.shdon}`);
+    }
+    // Chỉ đếm hóa đơn lượt này lấy thêm (không tính phần phiên đã có từ trước).
+    const before = job.done;
+    job.done = keys ? keys.purchase.size + keys.sold.size - (this.runnerBase.get(id) || 0) : job.done;
+    if (isRunnerProgress(job.phase, job.phase, before, job.done)) job.lastProgressAt = Date.now();
+    return { skip: this.runnerSkip(id), saved: job.done };
+  }
+
+  private runnerSkip(id: string) {
+    const keys = this.runnerKeys.get(id);
+    return { purchase: keys ? [...keys.purchase] : [], sold: keys ? [...keys.sold] : [] };
+  }
+
+  /** Máy chạy xong một lượt (được / lỗi). */
+  runnerFinish(id: string, input: { ok?: boolean; error?: string; summary?: string }) {
+    const job = this.runnerJob(id);
+    this.running.delete(id);
+    this.runnerKeys.delete(id);
+    this.runnerBase.delete(id);
+    if (job.status === 'RUNNING') {
+      job.status = input?.ok ? 'DONE' : 'FAILED';
+      if (!input?.ok) job.error = str(input?.error).slice(0, 500) || 'Máy chạy báo lỗi.';
+      job.phase = str(input?.summary).slice(0, 300) || (input?.ok ? `Xong — đã lưu ${job.done} hóa đơn có XML vào phiên công ty.` : `Lỗi — phần đã lấy (${job.done} hóa đơn có XML) vẫn đã lưu vào phiên.`);
+    }
+    this.pump();
+    return { ok: true };
+  }
+
+  /** Chạy thật một lượt; xong (kể cả lỗi) thì nhả chỗ và gọi người kế trong hàng. */
+  private launch(job: PortalJob, starter: () => Promise<void>) {
+    this.running.add(job.id);
+    job.status = 'RUNNING';
+    job.startedAt = Date.now();
+    job.phase = 'Đang lấy danh sách hóa đơn…';
+    void starter()
+      .catch((error) => {
+        job.status = 'FAILED';
+        job.error = error instanceof Error ? error.message : 'Lỗi không xác định khi lấy hóa đơn.';
+      })
+      .finally(() => {
+        this.running.delete(job.id);
+        this.pump();
+      });
+  }
+
+  /** Rút một id khỏi hàng chờ (khi hủy hoặc dọn lượt hết hạn). */
+  private dequeue(id: string) {
+    const index = this.waiting.indexOf(id);
+    if (index >= 0) this.waiting.splice(index, 1);
+    this.starters.delete(id);
+    this.runnerTasks.delete(id); // mật khẩu của lượt chưa giao → bỏ
+  }
+
+  private async runSync(job: PortalJob, kinds: InvoiceKind[], from: Date, to: Date, details: boolean, xml: boolean, check = 'all') {
     // 1. Danh sách: chia theo tháng (cổng giới hạn khoảng tìm), lần lượt từng trang.
     const months: [Date, Date][] = [];
     for (let start = new Date(from); start <= to; start = new Date(start.getFullYear(), start.getMonth() + 1, 1)) {
@@ -348,18 +755,25 @@ export class TaxPortalService {
     const seen = new Set<string>();
     for (const kind of kinds) {
       // Mua vào: cổng lọc theo kết quả xử lý (đã cấp mã / không mã / máy tính tiền).
-      const filters = kind === 'purchase' ? [';ttxly==5', ';ttxly==6', ';ttxly==8'] : [''];
+      // check = '5' | '6' | '8' lấy đúng 1 loại; 'all' (hoặc giá trị lạ) lấy cả 3, chạy lần lượt.
+      const all = [';ttxly==5', ';ttxly==6', ';ttxly==8'];
+      const filters = kind === 'purchase'
+        ? (['5', '6', '8'].includes(check) ? [`;ttxly==${check}`] : all)
+        : [''];
       for (const [start, end] of months) {
         for (const filter of filters) {
           let state = '';
+          let pages = 0;
           do {
+            pages += 1;
+            if (pages > MAX_LIST_PAGES) throw new BadRequestException(`Cổng trả quá ${MAX_LIST_PAGES} trang danh sách cho 1 tháng — dừng để không lặp vô hạn.`);
             if (job.status !== 'RUNNING') return;
             job.phase = `Đang lấy danh sách hóa đơn ${kind === 'purchase' ? 'mua vào' : 'bán ra'} tháng ${pad(start.getMonth() + 1)}/${start.getFullYear()}…`;
             const search = `tdlap=ge=${dmy(start)}T00:00:00;tdlap=le=${dmy(end)}T23:59:59${filter}`;
             const page = await this.request<{ datas?: Record<string, unknown>[]; state?: string; total?: number }>(
               'GET',
               `/query/invoices/${kind}?sort=tdlap:desc,khmshdon:asc,shdon:desc&size=${PAGE_SIZE}${state ? `&state=${encodeURIComponent(state)}` : ''}&search=${search}`,
-              { token: session.token },
+              { token: job.token },
             );
             for (const row of page.datas || []) {
               const invoice = this.fromList(kind, row);
@@ -368,7 +782,9 @@ export class TaxPortalService {
               seen.add(key);
               job.invoices.push(invoice);
             }
-            state = page.datas?.length === PAGE_SIZE && page.state ? page.state : '';
+            // Cổng trả lại đúng "state" vừa gửi = không sang trang được → dừng, không gọi mãi cùng một trang.
+            const nextState = page.datas?.length === PAGE_SIZE && page.state ? page.state : '';
+            state = nextState && nextState !== state ? nextState : '';
             await sleep(REQUEST_GAP_MS);
           } while (state);
         }
@@ -384,7 +800,7 @@ export class TaxPortalService {
         const params = `nbmst=${encodeURIComponent(invoice.sellerTaxCode)}&khhdon=${encodeURIComponent(invoice.khhdon)}&shdon=${encodeURIComponent(invoice.shdon)}&khmshdon=${encodeURIComponent(invoice.khmshdon)}`;
         if (details) {
           try {
-            const detail = await this.request<Record<string, unknown>>('GET', `/query/invoices/detail?${params}`, { token: session.token });
+            const detail = await this.request<Record<string, unknown>>('GET', `/query/invoices/detail?${params}`, { token: job.token });
             this.applyDetail(invoice, detail);
           } catch (error) {
             if (error instanceof ConflictException) throw error;
@@ -395,7 +811,7 @@ export class TaxPortalService {
         }
         if (xml) {
           try {
-            const zipBuffer = await this.request<Buffer>('GET', `/query/invoices/export-xml?${params}`, { token: session.token, binary: true });
+            const zipBuffer = await this.request<Buffer>('GET', `/query/invoices/export-xml?${params}`, { token: job.token, binary: true });
             const zip = await JSZip.loadAsync(zipBuffer);
             const entry = Object.values(zip.files).find((file) => !file.dir && /\.xml$/i.test(file.name));
             if (entry) {
@@ -414,8 +830,17 @@ export class TaxPortalService {
     }
     for (const invoice of job.invoices) invoice.dateWarnings = this.dateWarnings(invoice);
     job.invoices.sort(byIssueDate);
-    job.phase = `Xong: ${job.invoices.length} hóa đơn.`;
     job.status = 'DONE';
+    job.phase = `Xong: ${job.invoices.length} hóa đơn.`;
+    // Máy chủ tự lưu kết quả vào phiên của công ty (không cần trình duyệt nhân viên mở): nhân viên tắt máy vẫn còn.
+    if (job.companyId && job.year != null && this.onJobComplete) {
+      try {
+        await this.onJobComplete(job);
+        job.phase = `Xong: ${job.invoices.length} hóa đơn — đã lưu vào phiên công ty.`;
+      } catch (error) {
+        job.errors.push(`Lưu vào phiên không thành công: ${error instanceof Error ? error.message : 'lỗi'}`);
+      }
+    }
   }
 
   /**
@@ -425,19 +850,23 @@ export class TaxPortalService {
    * - (cũ) zip có data.json của tiện ích bản trước.
    * Mua vào / bán ra: MST xuất hiện nhiều nhất (ở cả 2 vai) là doanh nghiệp mình → mình là người mua = mua vào.
    */
-  async importFiles(ownerId: number, files: { name: string; buffer: Buffer; kind?: InvoiceKind }[]) {
+  async importFiles(ownerId: number, files: { name: string; buffer: Buffer; kind?: InvoiceKind }[], into?: string) {
     if (!files.length) throw new BadRequestException('Chọn file danh sách hóa đơn (.xlsx) và / hoặc file .zip / .xml hóa đơn tải từ cổng.');
     this.cleanup();
+    // into = nối thêm vào lần lấy đang có (đồng bộ đẩy dần từng hóa đơn): giữ nguyên id, hóa đơn đã có thì cập nhật.
+    const base = into ? this.jobs.get(into) : undefined;
+    if (base && base.ownerId !== ownerId) throw new NotFoundException('Không tìm thấy lần lấy hóa đơn (có thể đã hết hạn).');
     const job: PortalJob = {
-      id: randomUUID(), ownerId, status: 'DONE', phase: '', done: 0, total: 0,
+      id: base ? base.id : randomUUID(), ownerId, status: 'DONE', phase: '', done: 0, total: 0,
       invoices: [], errors: [], createdAt: Date.now(), xml: new Map(),
     };
     // forced: loại do người dùng chọn (ô "Mua vào" / "Bán ra"); không có thì tự nhận theo MST.
     const parsed: { invoice: PortalInvoice; raw: Buffer; forced?: InvoiceKind }[] = [];
     const listed: { invoice: PortalInvoice; forced?: InvoiceKind }[] = [];
     const fromData: PortalInvoice[] = [];
+    const listOnly: PortalInvoice[] = [];
 
-    const walk = async (name: string, buffer: Buffer, depth: number, forced?: InvoiceKind) => {
+    const walk =async (name: string, buffer: Buffer, depth: number, forced?: InvoiceKind) => {
       if (/\.xml$/i.test(name)) {
         const invoice = this.fromInvoiceXml(buffer);
         if (invoice) parsed.push({ invoice, raw: buffer, forced });
@@ -461,11 +890,17 @@ export class TaxPortalService {
         // Danh sách hóa đơn do tiện ích đồng bộ gửi thẳng từ web → làm danh sách gốc (như file Excel danh sách),
         // các file XML gửi kèm được ghép vào theo người bán + ký hiệu + số.
         try {
-          const data = JSON.parse(buffer.toString('utf8')) as { source?: string; items?: { kind?: string; row?: Record<string, unknown>; detail?: Record<string, unknown> }[] };
+          const data = JSON.parse(buffer.toString('utf8')) as { source?: string; items?: { kind?: string; row?: Record<string, unknown>; detail?: Record<string, unknown>; listOnly?: boolean }[] };
           if (data.source !== 'so-sach-extension' || !Array.isArray(data.items)) throw new Error('sai dạng');
           for (const item of data.items) {
             if (!item?.row || (item.kind !== 'purchase' && item.kind !== 'sold')) continue;
             const invoice = this.fromList(item.kind, item.row);
+            // Dòng chỉ-danh-sách (hóa đơn phiên đã có XML, tiện ích không tải lại): để riêng, không ghép / không thêm như hóa đơn mới.
+            if (item.listOnly) {
+              invoice.kind = forced || item.kind;
+              listOnly.push(invoice);
+              continue;
+            }
             // Chi tiết lấy ở màn "xem hóa đơn" (hóa đơn cổng không cho tải XML).
             if (item.detail) this.applyDetail(invoice, item.detail);
             listed.push({ invoice, forced: forced || item.kind });
@@ -492,6 +927,8 @@ export class TaxPortalService {
       }
     };
     for (const file of files) await walk(file.name, file.buffer, 0, file.kind);
+    // Hóa đơn đã có trong lần lấy cũ mà chưa có XML: cho vào cuối danh sách gốc → gặp XML mới về thì ghép chi tiết vào.
+    if (base) for (const old of base.invoices) if (!base.xml.has(invoiceKey(old))) listed.push({ invoice: old, forced: old.kind });
 
     // Doanh nghiệp mình = MST xuất hiện nhiều nhất (hòa → coi mình là người mua).
     const all = [...listed.map((l) => l.invoice), ...parsed.map((p) => p.invoice), ...fromData];
@@ -541,18 +978,35 @@ export class TaxPortalService {
         xmlByKey.delete(kindKey(row));
       } else {
         // Đã lấy được dòng hàng ở màn "xem hóa đơn" thì ghi rõ nguồn, không coi là thiếu.
-        row.detailError = row.lines.length ? 'Không có XML — chi tiết lấy từ màn xem hóa đơn' : 'Chưa có file XML';
+        // Kể cả hóa đơn không có dòng hàng (vd phí ngân hàng): chi tiết đã lấy là đủ như màn "Xem hóa đơn" của cổng.
+        row.detailError = row.lines.length || row.detailFetched ? 'Không có XML — chi tiết lấy từ màn xem hóa đơn' : 'Chưa có file XML';
       }
       add(row, xml?.raw);
     }
     // 2. XML không có trong danh sách (hoặc không đưa danh sách) → thêm theo ngày.
     const extraXml = [...xmlByKey.values()].sort((a, b) => this.dayValue(a.invoice.issueDate) - this.dayValue(b.invoice.issueDate) || a.invoice.shdon.localeCompare(b.invoice.shdon, undefined, { numeric: true }));
-    for (const { invoice, raw } of extraXml) add(invoice, raw);
+    for (const { invoice, raw } of extraXml) { invoice.fromXmlOnly = true; add(invoice, raw); }
     for (const invoice of fromData) add(invoice);
+    // Nối thêm: hóa đơn cũ đã có XML (và không bị lượt này ghi đè) giữ nguyên.
+    if (base) {
+      for (const old of base.invoices) {
+        const data = base.xml.get(invoiceKey(old));
+        if (data && !seen.has(kindKey(old))) { seen.add(kindKey(old)); job.xml.set(invoiceKey(old), data); job.invoices.push(old); }
+      }
+      job.period ||= base.period;
+      job.periods = { ...(base.periods || {}), ...(job.periods || {}) };
+      job.errors = [...base.errors, ...job.errors];
+    }
+    // Dòng chỉ-danh-sách: nối vào lần lấy đang có (không có phiên) → cập nhật trạng thái… của hóa đơn đã có, giữ chi tiết XML;
+    // lần lấy mới (có phiên) → để riêng, lúc gộp vào phiên mới so và ghi lịch sử (invoice-sessions).
+    if (listOnly.length) {
+      if (base) job.invoices = mergeWithChanges(job.invoices as unknown as SessionInvoice[], listOnly.map((invoice) => ({ ...invoice, listOnly: true })) as unknown as SessionInvoice[]).invoices as unknown as PortalInvoice[];
+      else job.listOnly = listOnly;
+    }
     // Bảng hiện từ ngày cũ nhất đến mới nhất; cùng ngày thì theo ký hiệu rồi số hóa đơn.
     job.invoices.sort(byIssueDate);
 
-    if (!job.invoices.length && !job.errors.length) job.errors.push('Không tìm thấy hóa đơn nào trong file.');
+    if (!job.invoices.length && !job.listOnly?.length && !job.errors.length) job.errors.push('Không tìm thấy hóa đơn nào trong file.');
     if (!job.period && job.invoices.length) {
       const days = job.invoices.map((i) => this.dayValue(i.issueDate)).filter(Boolean);
       const fmt = (v: number) => { const d = new Date(v); return `${pad(d.getUTCDate())}/${pad(d.getUTCMonth() + 1)}/${d.getUTCFullYear()}`; };
@@ -791,6 +1245,11 @@ export class TaxPortalService {
           + (relation === 1 ? ' (thay thế)' : relation === 2 ? ' (điều chỉnh)' : '')
         : '',
       relatedNote: str(related.GChu),
+      relationType: relation === 1 || relation === 2 ? relation : undefined,
+      relatedKhmshdon: relatedNo ? str(related.KHMSHDCLQuan || related.KHMSHDon) : undefined,
+      relatedKhhdon: relatedNo ? str(related.KHHDCLQuan || related.KHHDon) : undefined,
+      relatedShdon: relatedNo ? relatedNo.replace(/^0+(?=\d)/, '') : undefined,
+      relatedDate: relatedNo && relatedDate ? portalDate(relatedDate.length === 10 ? `${relatedDate}T00:00:00+07:00` : relatedDate) : undefined,
       secretCode: anyInfo('Mã số bí mật', 'MaSoBiMat', 'SecretCode'),
       paymentStatus: anyInfo('Trạng thái thanh toán', 'PaymentStatus'),
       signerName: anyInfo('DVKy', 'Đơn vị ký'),
@@ -1094,26 +1553,123 @@ export class TaxPortalService {
     };
   }
 
+  /**
+   * Chi tiết hóa đơn của cổng (dữ liệu của nút "Xem hóa đơn", /query/invoices/detail) → điền như khi đọc XML,
+   * để khung xem hóa đơn / Excel đầy đủ dù không có file XML. Tên trường của cổng = tên thẻ XML viết thường
+   * (NBan.DChi → nbdchi, TToan.TgTTTBChu → tgtttbchu…); mỗi ô thử vài tên vì cổng không công bố tài liệu.
+   */
   private applyDetail(invoice: PortalInvoice, detail: Record<string, unknown>) {
+    const pick = (record: Record<string, unknown>, ...names: string[]) => {
+      for (const name of names) { const value = str(record[name]); if (value) return value; }
+      return '';
+    };
+    const get = (...names: string[]) => pick(detail, ...names);
+    const amount = (...names: string[]) => num(get(...names) || null);
+    /** Thông tin khác (ttkhac: [{ ttruong, dlieu }]) của hóa đơn / dòng hàng. */
+    const infoOf = (value: unknown) => {
+      const map = new Map<string, string>();
+      for (const t of (Array.isArray(value) ? value : []) as Record<string, unknown>[]) {
+        const key = str(t.ttruong ?? t.TTruong);
+        if (key && !map.has(key)) map.set(key, str(t.dlieu ?? t.DLieu));
+      }
+      const used = new Set<string>();
+      const read = (...names: string[]) => {
+        for (const name of names) for (const [key, val] of map) if (key.toLowerCase() === name.toLowerCase() && val) { used.add(key); return val; }
+        return '';
+      };
+      const rest = () => [...map].filter(([key, val]) => !used.has(key) && val && !TECHNICAL_INFO.test(key)).map(([key, val]) => `${key}: ${val}`).join('; ');
+      return { read, rest };
+    };
+    const info = infoOf(detail.ttkhac);
+
+    invoice.detailFetched = true;
     invoice.signDate ||= portalDate(detail.nky);
     invoice.codeDate ||= portalDate(detail.ncma);
-    invoice.taxAuthorityCode ||= str(detail.mhdon);
-    invoice.sellerName ||= str(detail.nbten);
-    invoice.buyerName ||= str(detail.nmten || detail.nmtnmua);
-    invoice.buyerTaxCode ||= str(detail.nmmst);
+    invoice.taxAuthorityCode ||= get('mhdon', 'mccqt');
+    invoice.sellerTaxCode ||= get('nbmst');
+    invoice.sellerName ||= get('nbten');
+    invoice.buyerName ||= get('nmten', 'nmtnmua');
+    invoice.buyerTaxCode ||= get('nmmst');
+    if (invoice.amountBeforeTax === null || invoice.amountBeforeTax === undefined) invoice.amountBeforeTax = amount('tgtcthue');
+    if (invoice.vatAmount === null || invoice.vatAmount === undefined) invoice.vatAmount = amount('tgtthue');
+    if (invoice.totalAmount === null || invoice.totalAmount === undefined) invoice.totalAmount = amount('tgtttbso');
+    invoice.currency ||= get('dvtte') || 'VND';
+
     const rows = (detail.hdhhdvu || detail.hhdvu || []) as Record<string, unknown>[];
-    invoice.lines = (Array.isArray(rows) ? rows : []).map((row) => ({
-      stt: num(row.stt),
-      name: str(row.ten ?? row.thhdvu),
-      unit: str(row.dvtinh),
-      quantity: num(row.sluong),
-      unitPrice: num(row.dgia),
-      discountRate: num(row.tlckhau),
-      discount: num(row.stckhau),
-      amount: num(row.thtien),
-      vatRate: portalRate(row.ltsuat ?? row.tsuat),
-      vatAmount: num(row.tthue),
-    }));
+    invoice.lines = (Array.isArray(rows) ? rows : []).map((row) => {
+      const lineInfo = infoOf(row.ttkhac);
+      const vat = num(pick(row, 'tthue') || lineInfo.read('VATAmount', 'tthue', 'Tiền thuế dòng (Tiền thuế GTGT)', 'Tiền thuế GTGT', 'TienThue') || null);
+      return {
+        stt: num(row.stt),
+        nature: LINE_NATURE[str(row.tchat)] || str(row.tchat),
+        code: pick(row, 'mhhdvu'),
+        name: pick(row, 'ten', 'thhdvu'),
+        unit: pick(row, 'dvtinh'),
+        quantity: num(row.sluong),
+        unitPrice: num(row.dgia),
+        discountRate: num(row.tlckhau),
+        discount: num(row.stckhau),
+        amount: num(row.thtien),
+        vatRate: portalRate(row.ltsuat ?? row.tsuat),
+        vatAmount: vat,
+        totalWithVat: num(lineInfo.read('tgtien', 'Thành tiền thanh toán của hàng hóa', 'Thành tiền sau thuế', 'TotalAmountWithVAT') || null),
+        note: lineInfo.rest(),
+        lotNo: pick(row, 'slo') || lineInfo.read('Số lô', 'SoLo', 'LotNo', 'Lô'),
+        expiry: pick(row, 'hsdung', 'hansd') || lineInfo.read('Hạn sử dụng', 'HanSuDung', 'HSD', 'ExpiryDate'),
+      };
+    });
+
+    const money = (value: unknown) => (num(value) ?? 0).toLocaleString('vi-VN');
+    const rates = (Array.isArray(detail.thttltsuat) ? detail.thttltsuat : []) as Record<string, unknown>[];
+    const old = invoice.extra || ({} as PortalInvoiceExtra);
+    const keep = <K extends keyof PortalInvoiceExtra>(key: K, value: PortalInvoiceExtra[K]) => (old[key] !== undefined && old[key] !== '' && old[key] !== null ? old[key] : value);
+    invoice.extra = {
+      ...old,
+      invoiceName: keep('invoiceName', get('thdon')),
+      templateVersion: keep('templateVersion', get('pban')),
+      paymentMethod: keep('paymentMethod', get('htttoan', 'thtttoan')),
+      exchangeRate: keep('exchangeRate', amount('tgia')),
+      providerTaxCode: keep('providerTaxCode', get('msttcgp')),
+      vatSummary: keep('vatSummary', rates.map((r) => ({ rate: portalRate(r.tsuat ?? r.ltsuat), amount: num(r.thtien), vat: num(r.tthue) }))),
+      vatBreakdown: keep('vatBreakdown', rates.map((r) => `${portalRate(r.tsuat ?? r.ltsuat)}: ${money(r.thtien)} / thuế ${money(r.tthue)}`).join('; ')),
+      lookupCode: keep('lookupCode', info.read('Mã tra cứu', 'MaTraCuu', 'Mã tra cứu hóa đơn', 'LookupCode', 'SearchKey', 'TransactionID')),
+      lookupUrl: keep('lookupUrl', info.read('Link tra cứu', 'Website tra cứu', 'Trang tra cứu', 'LinkTraCuu', 'LookupUrl', 'SearchUrl', 'PortalLink') || PROVIDER_LOOKUP[get('msttcgp').split('-')[0]] || ''),
+      sellerAddress: keep('sellerAddress', get('nbdchi')),
+      sellerPhone: keep('sellerPhone', get('nbsdthoai')),
+      sellerFax: keep('sellerFax', get('nbfax')),
+      sellerEmail: keep('sellerEmail', get('nbdctdtu')),
+      sellerWebsite: keep('sellerWebsite', get('nbwebsite')),
+      sellerBankAccount: keep('sellerBankAccount', get('nbstkhoan', 'nbstknhang')),
+      sellerBank: keep('sellerBank', get('nbtnhang')),
+      sellerStore: keep('sellerStore', [get('nbmchang'), get('nbtchang')].filter(Boolean).join(' - ')),
+      buyerAddress: keep('buyerAddress', get('nmdchi')),
+      buyerCode: keep('buyerCode', get('nmmkhang', 'mkhang')),
+      buyerPerson: keep('buyerPerson', get('nmhvtnmhang', 'nmtnmua')),
+      buyerPhone: keep('buyerPhone', get('nmsdthoai')),
+      buyerEmail: keep('buyerEmail', get('nmdctdtu')),
+      buyerBankAccount: keep('buyerBankAccount', get('nmstkhoan', 'nmstknhang')),
+      buyerBank: keep('buyerBank', get('nmtnhang')),
+      buyerCitizenId: keep('buyerCitizenId', get('nmcccdan', 'nmcmnd')),
+      buyerPassport: keep('buyerPassport', get('nmshchieu')),
+      tradeDiscount: keep('tradeDiscount', amount('ttcktmai')),
+      nonTaxable: keep('nonTaxable', amount('tgtkcthue')),
+      otherAmount: keep('otherAmount', amount('tgtkhac')),
+      amountInWords: keep('amountInWords', get('tgtttbchu') || info.read('TotalAmountInWordsVN', 'Tổng tiền thanh toán bằng chữ')),
+      xmlNote: keep('xmlNote', get('gchu') || info.read('Ghi chú', 'GhiChu', 'Note')),
+      creator: keep('creator', info.read('Người lập', 'Người lập hóa đơn', 'NguoiLap', 'CreatedBy')),
+      otherInfo: keep('otherInfo', info.rest()),
+    };
+    // Hóa đơn gốc (TTHDLQuan) nếu chi tiết của cổng có — tên trường theo quy ước "thẻ XML viết thường" ở trên
+    // (tchdon, khmshdclquan, khhdclquan, shdclquan, nlhdclquan), CHƯA đối chiếu với dữ liệu cổng thật; không có thì bỏ qua.
+    const relatedNo = get('shdclquan');
+    if (relatedNo && !invoice.extra.relatedShdon) {
+      const relation = num(get('tchdon'));
+      invoice.extra.relationType = relation === 1 || relation === 2 ? relation : undefined;
+      invoice.extra.relatedKhmshdon = get('khmshdclquan');
+      invoice.extra.relatedKhhdon = get('khhdclquan');
+      invoice.extra.relatedShdon = relatedNo.replace(/^0+(?=\d)/, '');
+      invoice.extra.relatedDate = portalDate(get('nlhdclquan'));
+    }
   }
 
   /** Ngày ký / ngày cấp mã khác ngày lập (theo quy định phải cùng ngày hoặc cấp mã ngay sau khi ký). */
@@ -1226,12 +1782,45 @@ export class TaxPortalService {
   }
 
   private view(job: PortalJob, withInvoices = true) {
-    const { xml, ownerId: _owner, ...rest } = job;
-    return { ...rest, xmlCount: xml.size, invoices: withInvoices || job.status !== 'RUNNING' ? job.invoices : [], invoiceCount: job.invoices.length };
+    const { xml, ownerId: _owner, token: _token, ...rest } = job; // token KHÔNG bao giờ ra ngoài
+    // Đang xếp hàng: cho biết còn mấy người trước mình (0 = sắp tới lượt) và đang có mấy lượt chạy.
+    const queueAhead = job.status === 'QUEUED' ? Math.max(0, this.waiting.indexOf(job.id)) : undefined;
+    return {
+      ...rest,
+      xmlCount: xml.size,
+      invoices: withInvoices || job.status !== 'RUNNING' ? job.invoices : [],
+      invoiceCount: job.invoices.length,
+      queueAhead,
+      runningCount: this.running.size,
+      maxConcurrent: MAX_CONCURRENT,
+      runnerOnline: this.runnerOnline(),
+    };
   }
 
   private cleanup() {
-    const expired = Date.now() - JOB_TTL_MS;
-    for (const [id, job] of this.jobs) if (job.createdAt < expired) this.jobs.delete(id);
+    const now = Date.now();
+    let released = false;
+    for (const [id, job] of this.jobs) {
+      const active = job.status === 'QUEUED' || job.status === 'RUNNING';
+      // Lượt máy chạy mất liên lạc / kẹt không tiến triển / quá giờ → báo lỗi (nói rõ lý do), nhả hàng cho lượt kế.
+      // Máy chạy còn sống thì nhịp báo sống kế tiếp nhận cancelled → tự bấm Dừng và nhận lượt mới.
+      const verdict = runnerVerdict(job, now);
+      if (verdict) {
+        job.status = 'FAILED';
+        job.error = verdict;
+        job.phase = verdict.slice(0, 300);
+        this.running.delete(id);
+        this.runnerKeys.delete(id); this.runnerBase.delete(id);
+        released = true;
+      }
+      if (active ? (job.lastSeen || job.createdAt) < now - ACTIVE_TTL_MS : job.createdAt < now - JOB_TTL_MS) {
+        this.jobs.delete(id);
+        this.dequeue(id); // lỡ còn trong hàng chờ thì bỏ ra
+        this.running.delete(id);
+        this.runnerKeys.delete(id); this.runnerBase.delete(id);
+      }
+    }
+    // Vừa nhả chỗ chạy của lượt máy chạy bị cắt → gọi người kế trong hàng (pump không gọi lại cleanup, không lặp).
+    if (released) this.pump();
   }
 }

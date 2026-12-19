@@ -1,9 +1,9 @@
-import { BadRequestException, Body, Controller, Get, Param, Post, Query, Res, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Param, Post, Put, Query, Req, Res, UploadedFiles, UseInterceptors } from '@nestjs/common';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
 import { memoryStorage } from 'multer';
 import JSZip from 'jszip';
-import { CurrentUser } from '../../core/auth/auth.guard';
+import { AdminOnly, CurrentUser, Public, StaffOnly } from '../../core/auth/auth.guard';
 import { UserView } from '../../core/auth/auth.types';
 import { InvoiceKind, TaxPortalService } from './taxportal.service';
 import { ExportService } from '../../export/export.service';
@@ -46,6 +46,100 @@ export class TaxPortalController {
     return this.portal.startSync(user.id, body || {});
   }
 
+  /** Nhân viên đẩy lượt lấy hóa đơn: MST + mật khẩu + tên công ty + ngày. Máy chủ tự đăng nhập, mật khẩu KHÔNG lưu. */
+  @Post('push')
+  push(
+    @CurrentUser() user: UserView,
+    @Body() body: { username?: string; password?: string; companyName?: string; companyId?: string; year?: number; kinds?: InvoiceKind[]; from?: string; to?: string; details?: boolean; xml?: boolean; check?: string },
+  ) {
+    return this.portal.pushSync({ id: user.id, name: user.name }, body || {});
+  }
+
+  // ---- Máy chạy: trang "Máy chạy hóa đơn" mở trong Chrome thật trên máy chủ (có tiện ích đồng bộ), tài khoản admin ----
+
+  /**
+   * Trình canh trên máy chủ (server-runner-watch.ps1) hỏi: có lượt đang chờ mà máy chạy chưa bật không → tự mở Chrome.
+   * Không cần đăng nhập nhưng CHỈ trả lời khi hỏi từ chính máy chủ; chỉ trả có / không.
+   */
+  @Public()
+  @Get('runner/need')
+  runnerNeed(@Req() request: Request) {
+    const ip = request.socket.remoteAddress || '';
+    const local = ip === '::1' || ip.startsWith('127.') || ip.startsWith('::ffff:127.');
+    if (!local) throw new ForbiddenException();
+    return this.portal.runnerNeed();
+  }
+
+  /** Máy chạy hỏi việc: trả lượt chờ lâu nhất (kèm mật khẩu, máy chủ xóa ngay sau khi giao) hoặc null. */
+  @StaffOnly()
+  @Post('runner/claim')
+  runnerClaim() {
+    return this.portal.runnerClaim();
+  }
+
+  @StaffOnly()
+  @Post('runner/:id/progress')
+  runnerProgress(@Param('id') id: string, @Body() body: { phase?: string; done?: number; total?: number }) {
+    return this.portal.runnerProgress(id, body || {});
+  }
+
+  /** Hóa đơn máy chạy vừa lấy (cùng dạng /import) → lưu ngay vào phiên công ty của lượt. */
+  @StaffOnly()
+  @Post('runner/:id/import')
+  @UseInterceptors(FileFieldsInterceptor(
+    [{ name: 'purchase', maxCount: 500 }, { name: 'sold', maxCount: 500 }],
+    { storage: memoryStorage(), limits: { fileSize: 300 * 1024 * 1024, files: 1000 } },
+  ))
+  runnerImport(@Param('id') id: string, @UploadedFiles() groups: Record<string, Express.Multer.File[] | undefined>) {
+    const pick = (field: InvoiceKind) =>
+      (groups?.[field] || []).map((file) => ({ name: Buffer.from(file.originalname, 'latin1').toString('utf8'), buffer: file.buffer, kind: field }));
+    return this.portal.runnerImport(id, [...pick('purchase'), ...pick('sold')]);
+  }
+
+  @StaffOnly()
+  @Post('runner/:id/finish')
+  runnerFinish(@Param('id') id: string, @Body() body: { ok?: boolean; error?: string; summary?: string }) {
+    return this.portal.runnerFinish(id, body || {});
+  }
+
+  /** Danh sách hàng chờ — mọi nhân viên thấy hết (không kèm mật khẩu / hóa đơn). */
+  @Get('queue')
+  queue() {
+    return this.portal.queueList();
+  }
+
+  /** Quản trị viên dừng một lượt trong hàng (đang chờ hoặc đang chạy) để không nghẽn các đơn vị sau. */
+  @StaffOnly()
+  @Post('queue/:id/stop')
+  stopQueued(@Param('id') id: string) {
+    return this.portal.adminStop(id);
+  }
+
+  /** Chế độ lấy hóa đơn hiện tại: 'client' (tiện ích trên máy) hay 'server' (máy chủ tự chạy). Ai cũng đọc được. */
+  @Get('mode')
+  async mode() {
+    return { mode: await this.portal.getSyncMode() };
+  }
+
+  /** Cách máy chạy hóa đơn lấy dữ liệu: 'xml' (tải XML) hay 'detail' (chỉ xem chi tiết). */
+  @Get('fetch-mode')
+  async fetchMode() {
+    return { mode: await this.portal.getFetchMode() };
+  }
+
+  @StaffOnly()
+  @Put('fetch-mode')
+  setFetchMode(@Body() body: { mode?: string }) {
+    return this.portal.setFetchMode(body?.mode);
+  }
+
+  /** Quản trị chuyển chế độ lấy hóa đơn. */
+  @AdminOnly()
+  @Put('mode')
+  setMode(@Body() body: { mode?: string }) {
+    return this.portal.setSyncMode(body?.mode);
+  }
+
   /**
    * File hóa đơn người dùng tải từ cổng (.zip / .xml của tiện ích, danh sách .xlsx).
    * Trường "purchase" = ô Mua vào, "sold" = ô Bán ra (ép loại); "files" = tự nhận theo MST.
@@ -55,10 +149,10 @@ export class TaxPortalController {
     [{ name: 'purchase', maxCount: 500 }, { name: 'sold', maxCount: 500 }, { name: 'files', maxCount: 500 }],
     { storage: memoryStorage(), limits: { fileSize: 300 * 1024 * 1024, files: 1000 } },
   ))
-  import(@CurrentUser() user: UserView, @UploadedFiles() groups: Record<string, Express.Multer.File[] | undefined>) {
+  import(@CurrentUser() user: UserView, @UploadedFiles() groups: Record<string, Express.Multer.File[] | undefined>, @Query('into') into?: string) {
     const pick = (field: string, kind?: InvoiceKind) =>
       (groups?.[field] || []).map((file) => ({ name: Buffer.from(file.originalname, 'latin1').toString('utf8'), buffer: file.buffer, kind }));
-    return this.portal.importFiles(user.id, [...pick('purchase', 'purchase'), ...pick('sold', 'sold'), ...pick('files')]);
+    return this.portal.importFiles(user.id, [...pick('purchase', 'purchase'), ...pick('sold', 'sold'), ...pick('files')], into || undefined);
   }
 
   @Get('sync/:id')

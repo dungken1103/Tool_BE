@@ -82,7 +82,7 @@ export class AuditService implements OnModuleInit {
   }
 
   /** Ghi nhật ký; lỗi ghi nhật ký không làm hỏng thao tác chính. */
-  async record(entry: AuditEntry, options: { coalesce?: boolean } = {}) {
+  async record(entry: AuditEntry, options: { coalesce?: boolean; coalesceMinutes?: number } = {}) {
     try {
       const values = [
         entry.userId ?? null,
@@ -99,12 +99,14 @@ export class AuditService implements OnModuleInit {
       ];
       if (options.coalesce) {
         // Cùng người, cùng hành động, cùng đối tượng trong COALESCE_MINUTES phút → cập nhật dòng cũ (giờ sửa cuối, số lần).
+        // coalesceMinutes: thao tác kéo dài (vd 1 lượt máy chạy hóa đơn nhiều giờ, khóa theo mã lượt) gộp lâu hơn.
+        const minutes = Math.max(1, Math.min(24 * 60, Math.round(options.coalesceMinutes ?? COALESCE_MINUTES)));
         const updated = await this.pool.query(
           `UPDATE audit_logs SET at = now(), count = count + 1, summary = $3, detail = $7::jsonb, ip = $8, mac = $9, device = $10
            WHERE id = (
              SELECT id FROM audit_logs
              WHERE user_id IS NOT DISTINCT FROM $1::integer AND action = $2 AND entity_type IS NOT DISTINCT FROM $4::text
-               AND entity_id IS NOT DISTINCT FROM $5::text AND success = $6 AND at > now() - interval '${COALESCE_MINUTES} minutes'
+               AND entity_id IS NOT DISTINCT FROM $5::text AND success = $6 AND at > now() - interval '${minutes} minutes'
              ORDER BY at DESC LIMIT 1
            )`,
           [values[0], values[2], values[3], values[4], values[5], values[7], values[8], values[6], values[9], values[10]],

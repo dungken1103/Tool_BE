@@ -15,7 +15,24 @@ interface Described {
   entityId?: string;
   /** Lưu liên tục (tự lưu phiên) → gộp thành một dòng. */
   coalesce?: boolean;
+  /** Gộp trong bao nhiêu phút (mặc định 10). */
+  coalesceMinutes?: number;
 }
+
+/**
+ * MÁY CHẠY HÓA ĐƠN: mỗi lượt chỉ 1 dòng nhật ký (trước đây mỗi lần báo tiến độ / gửi hóa đơn về là 1 dòng → chạy
+ * 1000 hóa đơn trôi hết nhật ký). Nhận lượt → ghi dòng; gửi hóa đơn về / xong → cập nhật CHÍNH dòng đó (khóa = mã lượt).
+ * Tên công ty + khoảng ngày nhớ lúc nhận lượt (máy chủ khởi động lại giữa lượt thì chỉ còn mã lượt).
+ */
+const RUNNER_ACTION = 'invoice_sync.runner';
+const RUNNER_COALESCE_MINUTES = 24 * 60;
+const runnerLabels = new Map<string, string>();
+const runnerLabel = (id: string) => runnerLabels.get(id) || `lượt #${id}`;
+function rememberRunner(id: string, label: string) {
+  runnerLabels.set(id, label);
+  if (runnerLabels.size > 500) runnerLabels.delete(runnerLabels.keys().next().value as string); // giữ gọn bộ nhớ
+}
+const firstLine = (value: unknown) => String(value || '').split('\n')[0].slice(0, 200);
 
 type Body = Record<string, unknown> | undefined;
 
@@ -120,6 +137,7 @@ export function describe(method: string, routePath: string, request: AuthRequest
     case 'POST /invoices/extract': return { action: 'invoice.extract', summary: `Đọc hóa đơn: ${fileNames(request)}` };
 
     case 'POST /companies': return { action: 'company.create', summary: `Tạo công ty "${String(body?.name || '')}"`, entityType: 'company', entityId: (result as { id?: string })?.id };
+    case 'PUT /companies/:id/tax-code': return { action: 'company.tax_code', summary: `Gắn MST ${String(body?.taxCode || '(bỏ)')} cho công ty "${before?.name || '?'}"`, ...company };
     case 'PATCH /companies/:id': return { action: 'company.rename', summary: `Đổi tên công ty "${before?.name || '?'}" → "${String(body?.name || '')}"`, ...company };
     case 'POST /companies/:id/catalog/:kind': {
       const key = params.kind as 'customers' | 'suppliers' | 'employees';
@@ -193,11 +211,38 @@ export function describe(method: string, routePath: string, request: AuthRequest
     case 'DELETE /invoice-sessions/:sessionId/month/:month': return { action: 'invoice_session.remove_month', summary: `Bỏ hóa đơn tháng ${params.month} khỏi phiên hóa đơn`, entityType: 'invoice_session', entityId: params.sessionId };
     case 'DELETE /invoice-sessions/:sessionId': return { action: 'invoice_session.delete', summary: 'Xóa phiên hóa đơn', entityType: 'invoice_session', entityId: params.sessionId };
     case 'PUT /invoice-sessions/settings': return { action: 'invoice_session.settings', summary: `Đặt tự xóa phiên hóa đơn sau ${String(body?.keepDays || '?')} ngày không sửa` };
+    // Nhân viên đẩy lượt cho máy chủ chạy (KHÔNG ghi mật khẩu).
+    case 'POST /tax-portal/push': {
+      const kinds = ((body?.kinds as string[]) || []).map((kind) => INVOICE_KINDS[kind] || kind).join(', ') || '?';
+      return { action: 'invoice_sync.push', summary: `Đẩy lượt lấy hóa đơn ${kinds} lên máy chủ chạy: ${String(body?.companyName || '')} (MST ${String(body?.username || '?')}), ${String(body?.from || '?')} → ${String(body?.to || '?')}`, entityType: 'company', entityId: String(body?.companyId || '') || undefined };
+    }
+    // Máy chạy hỏi việc mỗi 10 giây / báo tiến độ mỗi 30 giây: không ghi (lượt đã có 1 dòng riêng, cập nhật bên dưới).
+    case 'POST /tax-portal/runner/claim': {
+      const job = (result as { job?: { id?: string; companyName?: string; username?: string; from?: string; to?: string } | null } | undefined)?.job;
+      if (!job?.id) return null;
+      const label = `${job.companyName || `MST ${job.username || '?'}`} (${job.from || '?'} → ${job.to || '?'})`;
+      rememberRunner(String(job.id), label);
+      return { action: RUNNER_ACTION, summary: `Máy chạy hóa đơn: ${label} — đang chạy`, entityType: 'runner_job', entityId: String(job.id), coalesce: true, coalesceMinutes: RUNNER_COALESCE_MINUTES };
+    }
+    case 'POST /tax-portal/runner/:id/progress': return null;
+    case 'POST /tax-portal/runner/:id/import': {
+      const saved = (result as { saved?: number } | undefined)?.saved;
+      return { action: RUNNER_ACTION, summary: `Máy chạy hóa đơn: ${runnerLabel(params.id)} — đang chạy${saved !== undefined ? `, đã lưu ${saved} hóa đơn vào phiên` : ''}`, entityType: 'runner_job', entityId: params.id, coalesce: true, coalesceMinutes: RUNNER_COALESCE_MINUTES };
+    }
+    case 'POST /tax-portal/runner/:id/finish': {
+      const outcome = body?.ok ? `XONG${body?.summary ? `: ${firstLine(body.summary)}` : ''}` : `LỖI: ${firstLine(body?.error) || 'không rõ'}`;
+      return { action: RUNNER_ACTION, summary: `Máy chạy hóa đơn: ${runnerLabel(params.id)} — ${outcome}`, entityType: 'runner_job', entityId: params.id, coalesce: true, coalesceMinutes: RUNNER_COALESCE_MINUTES };
+    }
+    case 'PUT /tax-portal/fetch-mode': return { action: 'invoice_sync.fetch_mode', summary: `Đổi cách máy chạy lấy hóa đơn sang ${body?.mode === 'detail' ? 'chỉ xem chi tiết (không tải XML)' : 'tải XML'}` };
+    case 'PUT /tax-portal/mode': return { action: 'invoice_sync.mode', summary: `Chuyển chế độ lấy hóa đơn sang ${body?.mode === 'server' ? 'máy chủ tự chạy' : 'tiện ích trên máy nhân viên'}` };
 
     case 'PUT /features/:id': return { action: 'feature.visibility', summary: `${body?.visible ? 'Hiện' : 'Ẩn'} card "${FEATURE_LABELS[params.id] || params.id}" trên trang chủ`, entityType: 'feature', entityId: params.id };
 
     case 'POST /extensions/:slot': return { action: 'extension.upload', summary: `Đẩy tệp tiện ích (${params.slot}): ${fileNames(request)}`, entityType: 'extension', entityId: params.slot };
     case 'DELETE /extensions/:slot': return { action: 'extension.remove', summary: `Bỏ tệp tiện ích đã đẩy (${params.slot})`, entityType: 'extension', entityId: params.slot };
+
+    case 'PUT /system-update/schedule': return { action: 'system.update.schedule', summary: `Đổi cài đặt tự cập nhật máy chủ: ${body?.enabled === false ? 'TẮT' : `BẬT lúc ${body?.time}`}` };
+    case 'POST /system-update/start': return { action: 'system.update', summary: 'Bấm cập nhật phần mềm máy chủ lên bản mới nhất' };
 
     case 'POST /compare/parse': return { action: 'compare.parse', summary: `Đọc file để so sánh hóa đơn: ${fileNames(request)}` };
 
@@ -260,7 +305,7 @@ export class AuditInterceptor implements NestInterceptor {
             device: [device.device, describeAgent(request.headers['user-agent'])].filter(Boolean).join(' · ') || null,
             success,
           },
-          { coalesce: success && described.coalesce },
+          { coalesce: success && described.coalesce, coalesceMinutes: described.coalesceMinutes },
         );
       } catch {
         // Lỗi ghi nhật ký không làm hỏng thao tác chính.

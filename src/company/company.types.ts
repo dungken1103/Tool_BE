@@ -116,6 +116,8 @@ export const MAX_TOLERANCE_DAYS = 60;
 export interface Company {
   id: string;
   name: string;
+  /** MST của chính công ty (10 số, hoặc kèm -3 số chi nhánh): đồng bộ hóa đơn chỉ chạy khi tài khoản cổng thuế khớp MST này. */
+  taxCode?: string;
   createdAt: string;
   customers: CatalogObject[];
   suppliers: CatalogObject[];

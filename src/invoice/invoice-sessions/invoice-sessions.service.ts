@@ -3,7 +3,7 @@ import { AuditService } from '../../core/audit/audit.service';
 import { AuthService } from '../../core/auth/auth.service';
 import type { UserView } from '../../core/auth/auth.types';
 import { DatabaseService } from '../../core/database/database.service';
-import { PortalInvoice, TaxPortalService, invoiceKey } from '../taxportal/taxportal.service';
+import { PortalInvoice, PortalJob, TaxPortalService, invoiceKey } from '../taxportal/taxportal.service';
 import { SessionInvoice, clampKeepDays, cleanupDue, countByMonth, sessionKey, vietnamDate } from './invoice-session.logic';
 import * as sql from './invoice-sessions.sql';
 
@@ -60,6 +60,17 @@ export class InvoiceSessionsService implements OnModuleInit, OnModuleDestroy {
       this.logger.error(`Không tạo được bảng phiên hóa đơn: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
+    try {
+      // Một lần: đổi phiên cũ (riêng từng người) sang phiên dùng chung theo (công ty, năm).
+      const result = await sql.migrateToSharedSessions(this.pool);
+      if (result.migrated) this.logger.log(`Đã chuyển phiên hóa đơn sang dùng chung theo công ty-năm (gộp ${result.mergedRows} phiên trùng của nhiều người).`);
+    } catch (error) {
+      this.logger.error(`Không chuyển được phiên hóa đơn sang dùng chung (giữ nguyên như cũ): ${error instanceof Error ? error.message : String(error)}`);
+    }
+    // Lượt máy chủ tự lấy hóa đơn xong → tự lưu vào phiên công ty (không cần trình duyệt nhân viên mở).
+    this.portal.setCompletionHandler((job) => this.saveJobToSession(job));
+    // Máy chạy nhận lượt mới → biết sẵn hóa đơn nào phiên công ty đã có XML để bỏ qua (không chạy lại từ đầu).
+    this.portal.setSessionKeysHandler((companyId, year) => sql.sessionXmlKeys(this.pool, companyId, year));
     void this.maybeCleanup();
     this.timer = setInterval(() => void this.maybeCleanup(), CHECK_EVERY_MS);
   }
@@ -81,7 +92,8 @@ export class InvoiceSessionsService implements OnModuleInit, OnModuleDestroy {
   /** Mở phiên của công ty-năm: chưa có → session null, job null. */
   async open(user: UserView, companyId: string, year: number) {
     await this.assertCompany(user, companyId);
-    const stored = await sql.loadSession<SessionInvoice>(this.pool, user.id, companyId, year);
+    // Phiên dùng chung theo (công ty, năm): chọn công ty là thấy dữ liệu đã có, dù ai tạo.
+    const stored = await sql.loadSession<SessionInvoice>(this.pool, companyId, year);
     return this.present(user, stored);
   }
 
@@ -95,22 +107,50 @@ export class InvoiceSessionsService implements OnModuleInit, OnModuleDestroy {
       if (data) xmlByKey.set(sessionKey(invoice as unknown as SessionInvoice), data);
     }
     await this.transaction((client) =>
-      sql.appendToSession(client, user.id, companyId, year, raw.invoices as unknown as SessionInvoice[], xmlByKey));
-    return this.present(user, await sql.loadSession<SessionInvoice>(this.pool, user.id, companyId, year));
+      sql.appendToSession(client, user.id, companyId, year, this.withListOnly(raw), xmlByKey));
+    return this.present(user, await sql.loadSession<SessionInvoice>(this.pool, companyId, year));
+  }
+
+  /**
+   * Hóa đơn của lượt + các dòng chỉ-danh-sách (hóa đơn phiên đã có XML nên tiện ích không tải lại, chỉ gửi dòng danh sách cổng)
+   * → mergeWithChanges chỉ cập nhật trường so sánh của chúng (trạng thái, kết quả kiểm tra…) và ghi lịch sử.
+   */
+  private withListOnly(job: Pick<PortalJob, 'invoices' | 'listOnly'>) {
+    return [...job.invoices, ...(job.listOnly || []).map((invoice) => ({ ...invoice, listOnly: true }))] as unknown as SessionInvoice[];
+  }
+
+  /**
+   * Máy chủ chạy lượt xong (pushSync) → tự lưu thẳng vào phiên công ty, không qua trình duyệt nhân viên.
+   * Nhờ vậy nhân viên bấm đẩy rồi tắt máy, kết quả vẫn vào phiên; ai chọn đúng công ty + năm là thấy.
+   * owner_id lưu người đẩy (người cập nhật gần nhất); phiên dùng chung nên mọi người được phân đều thấy.
+   */
+  async saveJobToSession(job: PortalJob) {
+    if (!job.companyId || job.year == null || (!job.invoices.length && !job.listOnly?.length)) return;
+    const xmlByKey = new Map<string, Buffer>();
+    for (const invoice of job.invoices) {
+      const data = job.xml.get(invoiceKey(invoice));
+      if (data) xmlByKey.set(sessionKey(invoice as unknown as SessionInvoice), data);
+    }
+    await this.transaction((client) =>
+      sql.appendToSession(client, job.ownerId, job.companyId!, job.year!, this.withListOnly(job), xmlByKey));
   }
 
   async removeMonth(user: UserView, id: string, month: number) {
     const session = await this.transaction(async (client) => {
-      const found = await client.query<{ year: number }>(`SELECT year FROM invoice_sessions WHERE id = $1 AND owner_id = $2`, [id, user.id]);
-      if (!found.rows[0]) return null;
-      return sql.removeMonth(client, user.id, id, found.rows[0].year, month);
+      const found = await sql.sessionById(client, id);
+      if (!found) return null;
+      await this.assertCompany(user, found.companyId); // quyền theo công ty của phiên dùng chung
+      return sql.removeMonth(client, id, found.year, month);
     });
     if (!session) throw new NotFoundException('Không tìm thấy phiên hóa đơn.');
-    return this.present(user, await sql.loadSession<SessionInvoice>(this.pool, user.id, session.companyId, session.year));
+    return this.present(user, await sql.loadSession<SessionInvoice>(this.pool, session.companyId, session.year));
   }
 
   async remove(user: UserView, id: string) {
-    if (!(await sql.deleteSession(this.pool, user.id, id))) throw new NotFoundException('Không tìm thấy phiên hóa đơn.');
+    const found = await sql.sessionById(this.pool, id);
+    if (!found) throw new NotFoundException('Không tìm thấy phiên hóa đơn.');
+    await this.assertCompany(user, found.companyId); // quyền theo công ty của phiên dùng chung
+    if (!(await sql.deleteSession(this.pool, id))) throw new NotFoundException('Không tìm thấy phiên hóa đơn.');
     const job = this.jobOfSession.get(id);
     if (job) this.portal.dropJob(user.id, job);
     this.jobOfSession.delete(id);
@@ -141,7 +181,7 @@ export class InvoiceSessionsService implements OnModuleInit, OnModuleDestroy {
 
   /** Phiên → thông tin hiển thị + lượt trong bộ nhớ (khóa XML theo invoiceKey của TaxPortalService). */
   private async present(user: UserView, stored: Stored) {
-    if (!stored) return { session: null, job: null };
+    if (!stored) return { session: null, job: null, changes: [] };
     const invoices = stored.invoices as unknown as PortalInvoice[];
     const xml = new Map<string, Buffer>();
     for (const invoice of invoices) {
@@ -165,7 +205,8 @@ export class InvoiceSessionsService implements OnModuleInit, OnModuleDestroy {
     if (previous) this.portal.dropJob(user.id, previous);
     const job = this.portal.registerJob(user.id, invoices, xml, `Phiên năm ${stored.year}: ${invoices.length} hóa đơn.`);
     this.jobOfSession.set(stored.id, job.id);
-    return { session, job };
+    // Lịch sử thay đổi hóa đơn giữa các lần đồng bộ (mới nhất trước) — bảng "Hóa đơn thay đổi" trên trang phiên.
+    return { session, job, changes: stored.changes };
   }
 
   /** Nhân viên chỉ dùng phiên của công ty được phân (admin / quản lý: mọi công ty). */

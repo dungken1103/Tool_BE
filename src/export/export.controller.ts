@@ -77,8 +77,8 @@ export class ExportController {
 
   /** Bảng tự do (Tổng hợp / Chi tiết) đúng như đang hiện trên web: cột và dòng do trình duyệt gửi lên. */
   @Post('rows')
-  async rows(@Body() body: { rows?: VoucherRow[]; columns?: SheetColumn[]; sheetName?: string; fileName?: string }, @Res() response: Response) {
-    const buffer = await this.exportService.rowsSheet(body?.rows || [], body?.columns || [], body?.sheetName);
+  async rows(@Body() body: { rows?: VoucherRow[]; columns?: SheetColumn[]; sheetName?: string; fileName?: string; highlightKey?: string }, @Res() response: Response) {
+    const buffer = await this.exportService.rowsSheet(body?.rows || [], body?.columns || [], body?.sheetName, body?.highlightKey);
     sendXlsx(response, buffer, (body?.fileName || 'Bang.xlsx').replace(/[\\/:*?"<>|]+/g, '_'));
   }
 

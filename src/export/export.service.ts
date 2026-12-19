@@ -49,7 +49,8 @@ export class ExportService {
   }
 
   /** Bảng tự do: tiêu đề vàng, đóng băng dòng đầu; dùng cho tab Tổng hợp / Chi tiết (không có mẫu phần mềm). */
-  async rowsSheet(rows: VoucherRow[], columns: SheetColumn[], sheetName = 'Sheet1') {
+  /** highlightKey: dòng có ô dữ liệu này là true (vd hóa đơn thay đổi bất thường) → tô nền đỏ nhạt cả dòng. */
+  async rowsSheet(rows: VoucherRow[], columns: SheetColumn[], sheetName = 'Sheet1', highlightKey?: string) {
     if (!Array.isArray(rows) || !rows.length || !Array.isArray(columns) || !columns.length) {
       throw new BadRequestException('Không có dòng dữ liệu để xuất.');
     }
@@ -71,6 +72,7 @@ export class ExportService {
         this.writeCell(cell, { key: column.key, header: column.header, type: column.type || 'text' }, data[column.key]);
         // Cột chữ dài (giải thích): tự xuống dòng trong ô.
         if (column.wrap) cell.alignment = { vertical: 'top', wrapText: true };
+        if (highlightKey && (data[highlightKey] as unknown) === true) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFE4E6' } };
       });
     });
     sheet.views = [{ state: 'frozen', ySplit: 1 }];

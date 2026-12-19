@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   Patch,
@@ -61,8 +62,27 @@ export class CompanyController {
   /** Chỉ admin / quản lý thêm công ty. */
   @StaffOnly()
   @Post()
-  create(@Body() body: { name: string }) {
-    return this.companyService.create(body?.name);
+  create(@Body() body: { name: string; taxCode?: string }) {
+    return this.companyService.create(body?.name, body?.taxCode);
+  }
+
+  /** Công ty đã xóa (thùng rác) — chỉ admin / quản lý. */
+  @StaffOnly()
+  @Get('trash')
+  trash() {
+    return this.companyService.listTrash();
+  }
+
+  @StaffOnly()
+  @Post('trash/:id/restore')
+  restore(@Param('id') id: string) {
+    return this.companyService.restore(id);
+  }
+
+  /** Tra tên doanh nghiệp theo MST (dữ liệu công khai của Cục Thuế) để kiểm tra MST đăng nhập có đúng công ty. */
+  @Get('tax-lookup/:taxCode')
+  taxLookup(@Param('taxCode') taxCode: string) {
+    return this.companyService.lookupTaxCode(taxCode);
   }
 
   @Get(':id')
@@ -70,6 +90,8 @@ export class CompanyController {
     return this.companyService.get(id);
   }
 
+  /** Đổi tên — chỉ admin / quản lý. */
+  @StaffOnly()
   @Patch(':id')
   rename(@Param('id') id: string, @Body() body: { name: string }) {
     return this.companyService.rename(id, body?.name);
@@ -139,6 +161,20 @@ export class CompanyController {
   @Put(':id/rules')
   saveRules(@Param('id') id: string, @Body() body: { rules: AccountingRule[] }) {
     return this.companyService.saveRules(id, body?.rules);
+  }
+
+  /** Gắn MST công ty (chỉ admin / quản lý) — đồng bộ hóa đơn dùng để chặn nhầm công ty. */
+  @StaffOnly()
+  @Put(':id/tax-code')
+  setTaxCode(@Param('id') id: string, @Body() body: { taxCode?: string }) {
+    return this.companyService.setTaxCode(id, String(body?.taxCode ?? ''));
+  }
+
+  /** Xóa công ty (chuyển vào thùng rác, khôi phục được) — chỉ admin / quản lý. */
+  @StaffOnly()
+  @Delete(':id')
+  remove(@Param('id') id: string) {
+    return this.companyService.remove(id);
   }
 
   @Put(':id/settings')

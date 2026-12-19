@@ -41,7 +41,8 @@ test('gộp hai lượt: trùng khóa giữ bản mới, XML cũ không bị ghi
   assert.equal(second.id, first.id);
   assert.equal(second.invoices.length, 3);
   assert.equal(second.invoices[0].v, 'mới');
-  const loaded = await sql.loadSession(client, owner, 'test-company', 2026);
+  // Phiên dùng chung theo (công ty, năm): loadSession không còn tham số người dùng.
+  const loaded = await sql.loadSession(client, 'test-company', 2026);
   assert.equal(loaded.xml.get('purchase|0101|1C26TAA|1')?.toString(), '<xml cu/>');
   assert.equal(loaded.invoices.length, 3);
 }));
@@ -50,15 +51,18 @@ test('bỏ tháng xóa cả XML của hóa đơn bị bỏ', { skip: !url && 'kh
   const owner = -992;
   const saved = await sql.appendToSession(client, owner, 'test-company', 2026, [inv('1', '05/01/2026'), inv('2', '03/02/2026')],
     new Map([[ 'purchase|0101|1C26TAA|1', Buffer.from('a') ], [ 'purchase|0101|1C26TAA|2', Buffer.from('b') ]]));
-  await sql.removeMonth(client, owner, saved.id, 2026, 1);
-  const loaded = await sql.loadSession(client, owner, 'test-company', 2026);
+  // Quyền theo công ty kiểm ở tầng service; removeMonth / loadSession không còn tham số người dùng.
+  await sql.removeMonth(client, saved.id, 2026, 1);
+  const loaded = await sql.loadSession(client, 'test-company', 2026);
   assert.deepEqual(loaded.invoices.map((x) => x.shdon), ['2']);
   assert.deepEqual([...loaded.xml.keys()], ['purchase|0101|1C26TAA|2']);
 }));
 
 test('dọn: xóa phiên không sửa quá N ngày, giữ phiên mới, XML đi theo', { skip: !url && 'không có DATABASE_URL' }, () => inRollback(async (client) => {
+  // Phiên dùng chung theo (công ty, năm): hai phiên riêng phải khác công ty (trước đây khác người dùng cùng công ty).
   const old = await sql.appendToSession(client, -993, 'test-company', 2026, [inv('1', '05/01/2026')], new Map([[ 'purchase|0101|1C26TAA|1', Buffer.from('x') ]]));
-  const fresh = await sql.appendToSession(client, -994, 'test-company', 2026, [inv('1', '05/01/2026')], new Map());
+  const fresh = await sql.appendToSession(client, -994, 'test-company-2', 2026, [inv('1', '05/01/2026')], new Map());
+  assert.notEqual(fresh.id, old.id);
   await client.query(`UPDATE invoice_sessions SET updated_at = now() - interval '6 days' WHERE id = $1`, [old.id]);
   await client.query(`UPDATE invoice_sessions SET updated_at = now() - interval '4 days' WHERE id = $1`, [fresh.id]);
   // Chỉ đếm phiên thử (phiên thật cũ, nếu có, cũng sẽ bị xóa trong transaction này nhưng được ROLLBACK).
@@ -67,6 +71,16 @@ test('dọn: xóa phiên không sửa quá N ngày, giữ phiên mới, XML đi 
   assert.deepEqual(left.rows.map((row) => row.id), [fresh.id]);
   const xml = await client.query('SELECT 1 FROM invoice_session_xml WHERE session_id = $1', [old.id]);
   assert.equal(xml.rowCount, 0);
+}));
+
+test('hai người cùng công ty + năm dùng chung một phiên; owner_id là người cập nhật gần nhất', { skip: !url && 'không có DATABASE_URL' }, () => inRollback(async (client) => {
+  const first = await sql.appendToSession(client, -995, 'test-company', 2026, [inv('1', '05/01/2026')], new Map());
+  const second = await sql.appendToSession(client, -996, 'test-company', 2026, [inv('2', '06/01/2026')], new Map());
+  assert.equal(second.id, first.id);
+  assert.equal(second.ownerId, -996);
+  assert.deepEqual(second.invoices.map((x) => x.shdon), ['1', '2']);
+  const { rows } = await client.query('SELECT count(*)::int AS n FROM invoice_sessions WHERE company_id = $1 AND year = $2', ['test-company', 2026]);
+  assert.equal(rows[0].n, 1);
 }));
 
 test('cài đặt: đọc / ghi số ngày giữ phiên', { skip: !url && 'không có DATABASE_URL' }, () => inRollback(async (client) => {

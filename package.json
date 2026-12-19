@@ -9,7 +9,7 @@
     "start:prod": "node dist/main",
     "backup": "node scripts/backup.js",
     "restore": "node scripts/restore.js",
-    "test": "node ./node_modules/typescript/bin/tsc -p tsconfig.build.json && node --test \"test/*.test.mjs\""
+    "test": "node ./node_modules/typescript/bin/tsc -p tsconfig.build.json && node --test --test-concurrency=1 \"test/*.test.mjs\""
   },
   "dependencies": {
     "@google/genai": "^1.11.0",

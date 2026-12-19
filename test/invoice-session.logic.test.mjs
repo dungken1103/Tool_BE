@@ -53,3 +53,12 @@ test('clampKeepDays: 1–365, mặc định 5', () => {
   assert.equal(clampKeepDays(7.6), 7);
   assert.equal(clampKeepDays('12'), 12);
 });
+
+test('gộp phiên: bản đã xem chi tiết (không dòng hàng) thay bản chỉ có dòng danh sách', async () => {
+  const { mergeWithChanges } = await import('../dist/invoice/invoice-sessions/invoice-session.logic.js').then((m) => m.default || m);
+  const base = { kind: 'purchase', sellerTaxCode: '0101', khmshdon: '1', khhdon: 'K26TNA', shdon: '101', issueDate: '01/01/2026', lines: [] };
+  const { invoices } = mergeWithChanges([{ ...base, detailError: 'Chưa có file XML' }], [{ ...base, detailFetched: true, detailError: 'Không có XML — chi tiết lấy từ màn xem hóa đơn', extra: { sellerAddress: 'X' } }]);
+  assert.equal(invoices.length, 1);
+  assert.equal(invoices[0].detailFetched, true);
+  assert.equal(invoices[0].extra.sellerAddress, 'X');
+});

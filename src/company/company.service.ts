@@ -80,6 +80,16 @@ const cellNumber = (cell: ExcelJS.Cell) => {
   return Number(cellText(cell).replace(/[.,\s]/g, '')) || 0;
 };
 
+export interface TaxLookup {
+  taxCode: string;
+  found: boolean;
+  name?: string;
+  address?: string;
+  status?: string;
+  /** Không hỏi được dịch vụ tra cứu (mất mạng…): khác với "không có MST này". */
+  unavailable?: boolean;
+}
+
 @Injectable()
 export class CompanyService {
   private readonly dataDir: string;
@@ -95,9 +105,11 @@ export class CompanyService {
     const companies = await Promise.all(files.map((file) => this.read(path.basename(file, '.json'))));
     return companies
       .sort((a, b) => a.name.localeCompare(b.name, 'vi'))
-      .map(({ id, name, customers, suppliers, rules }) => ({
+      .map(({ id, name, taxCode, createdAt, customers, suppliers, rules }) => ({
         id,
         name,
+        taxCode: taxCode || '',
+        createdAt,
         customerCount: customers.length,
         supplierCount: suppliers.length,
         newObjectCount: [...customers, ...suppliers].filter((item) => item.isNew).length,
@@ -105,11 +117,13 @@ export class CompanyService {
       }));
   }
 
-  async create(name: string) {
+  async create(name: string, taxCode?: string) {
     if (!name?.trim()) throw new BadRequestException('Vui lòng nhập tên công ty.');
+    const code = await this.checkTaxCode('', taxCode);
     const company: Company = {
       id: randomUUID(),
       name: name.trim(),
+      ...(code ? { taxCode: code } : {}),
       createdAt: new Date().toISOString(),
       customers: [],
       suppliers: [],
@@ -139,6 +153,102 @@ export class CompanyService {
     return this.update(id, (company) => {
       company.name = name.trim();
     });
+  }
+
+  private readonly taxLookupCache = new Map<string, { at: number; value: TaxLookup }>();
+
+  /**
+   * Tra tên doanh nghiệp theo MST từ dữ liệu công khai của Cục Thuế (api.vietqr.io, miễn phí, chỉ gửi MST).
+   * Có nhớ tạm 12 giờ; mất mạng / dịch vụ lỗi → unavailable (không chặn người dùng).
+   */
+  async lookupTaxCode(raw: string): Promise<TaxLookup> {
+    const taxCode = String(raw || '').replace(/\D/g, '').slice(0, 10);
+    if (taxCode.length !== 10) throw new BadRequestException('MST gồm 10 số.');
+    const cached = this.taxLookupCache.get(taxCode);
+    if (cached && Date.now() - cached.at < 12 * 3600_000) return cached.value;
+    try {
+      const response = await fetch(`https://api.vietqr.io/v2/business/${taxCode}`, { signal: AbortSignal.timeout(8000), headers: { Accept: 'application/json' } });
+      const body = (await response.json()) as { code?: string; data?: { name?: string; address?: string; status?: string } | null };
+      const value: TaxLookup = body.code === '00' && body.data?.name
+        ? { taxCode, found: true, name: body.data.name, address: body.data.address || '', status: body.data.status || '' }
+        : { taxCode, found: false };
+      this.taxLookupCache.set(taxCode, { at: Date.now(), value });
+      return value;
+    } catch {
+      return { taxCode, found: false, unavailable: true };
+    }
+  }
+
+  /** Gắn MST cho công ty (mỗi MST chỉ một công ty). Rỗng = bỏ MST. */
+  async setTaxCode(id: string, taxCode: string) {
+    const code = await this.checkTaxCode(id, taxCode);
+    return this.update(id, (company) => {
+      if (code) company.taxCode = code;
+      else delete company.taxCode;
+    });
+  }
+
+  /** Chuẩn hóa + kiểm tra MST (rỗng = không gắn); MST đã thuộc công ty khác (trừ `id`) thì báo lỗi. */
+  private async checkTaxCode(id: string, taxCode?: string) {
+    const code = String(taxCode || '').replace(/\s/g, '');
+    if (code && !/^\d{10}(-\d{3})?$/.test(code)) throw new BadRequestException('MST gồm 10 số (chi nhánh thêm -3 số), ví dụ 0312345678.');
+    if (code) {
+      const head = code.slice(0, 10);
+      const other = (await this.list()).find((company) => company.id !== id && company.taxCode.slice(0, 10) === head);
+      if (other) throw new BadRequestException(`MST ${head} đã gắn cho công ty "${other.name}".`);
+    }
+    return code;
+  }
+
+  /** Xóa công ty: chuyển file sang thư mục thùng rác (khôi phục được), không đụng phiên sao kê / hóa đơn hay phân quyền. */
+  async remove(id: string) {
+    const company = await this.read(id);
+    const task = this.writeQueue.then(async () => {
+      await fs.mkdir(this.trashDir, { recursive: true });
+      await fs.rename(this.filePath(id), path.join(this.trashDir, `${id}.json`));
+    });
+    this.writeQueue = task.catch(() => undefined);
+    await task;
+    return { id, name: company.name };
+  }
+
+  /** Danh sách công ty đã xóa (mới xóa trước). */
+  async listTrash() {
+    await fs.mkdir(this.trashDir, { recursive: true });
+    const files = (await fs.readdir(this.trashDir)).filter((file) => file.endsWith('.json'));
+    const items = await Promise.all(files.map(async (file) => {
+      const full = path.join(this.trashDir, file);
+      try {
+        const company = JSON.parse(await fs.readFile(full, 'utf8')) as Company;
+        return { id: company.id, name: company.name, taxCode: company.taxCode || '', deletedAt: (await fs.stat(full)).mtime.toISOString() };
+      } catch {
+        return null;
+      }
+    }));
+    return items.filter((item) => item !== null).sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
+  }
+
+  /** Khôi phục công ty từ thùng rác; MST đã gắn cho công ty khác trong lúc đó thì bỏ MST (gắn lại sau). */
+  async restore(id: string) {
+    if (!/^[\w-]+$/.test(id)) throw new NotFoundException('Không tìm thấy công ty.');
+    const source = path.join(this.trashDir, `${id}.json`);
+    let company: Company;
+    try {
+      company = JSON.parse(await fs.readFile(source, 'utf8')) as Company;
+    } catch {
+      throw new NotFoundException('Không tìm thấy công ty trong thùng rác.');
+    }
+    let droppedTaxCode = '';
+    if (company.taxCode) {
+      try { await this.checkTaxCode(id, company.taxCode); } catch { droppedTaxCode = company.taxCode; delete company.taxCode; }
+    }
+    const task = this.writeQueue.then(async () => {
+      await this.write(company);
+      await fs.unlink(source);
+    });
+    this.writeQueue = task.catch(() => undefined);
+    await task;
+    return { id, name: company.name, droppedTaxCode };
   }
 
   /** Nhập danh mục từ file Excel; đối tượng tự thêm trước đó mà chưa có trong file vẫn được giữ lại. */
@@ -547,6 +657,10 @@ export class CompanyService {
     const target = this.filePath(company.id);
     await fs.writeFile(`${target}.tmp`, JSON.stringify(company, null, 2), 'utf8');
     await fs.rename(`${target}.tmp`, target);
+  }
+
+  private get trashDir() {
+    return path.join(path.dirname(this.dataDir), 'companies-trash');
   }
 
   private filePath(id: string) {

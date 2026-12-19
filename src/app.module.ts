@@ -7,6 +7,7 @@ import { CompareModule } from './compare/compare.module';
 import { DatabaseModule } from './core/database/database.service';
 import { ExportModule } from './export/export.module';
 import { ExtensionsModule } from './core/extensions/extensions.module';
+import { SystemUpdateModule } from './core/system-update/system-update.module';
 import { FeaturesModule } from './core/features/features.module';
 import { GeminiModule } from './core/gemini/gemini.module';
 import { InvoiceModule } from './invoice/invoice/invoice.module';
@@ -33,6 +34,7 @@ import { TaxPortalModule } from './invoice/taxportal/taxportal.module';
     TaxPortalModule,
     FeaturesModule,
     ExtensionsModule,
+    SystemUpdateModule,
     CompareModule,
     LaborModule,
     InvoiceSessionsModule,
