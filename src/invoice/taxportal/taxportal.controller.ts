@@ -4,7 +4,7 @@ import type { Request, Response } from 'express';
 import { memoryStorage } from 'multer';
 import JSZip from 'jszip';
 import { AdminOnly, CurrentUser, Public, StaffOnly } from '../../core/auth/auth.guard';
-import { UserView } from '../../core/auth/auth.types';
+import { UserView, isStaff } from '../../core/auth/auth.types';
 import { InvoiceKind, TaxPortalService } from './taxportal.service';
 import { ExportService } from '../../export/export.service';
 import { formatOf } from '../../export/voucher-templates';
@@ -70,16 +70,30 @@ export class TaxPortalController {
     return this.portal.runnerNeed();
   }
 
+  /**
+   * Trình tự cập nhật trên máy chủ hỏi: máy chạy còn lượt nào không (hold=1: rảnh thì ngừng nhận lượt mới để đổi bản).
+   * Chỉ trả lời khi hỏi thẳng từ chính máy chủ (qua cổng chuyển tiếp / tên miền thì từ chối).
+   */
+  @Public()
+  @Get('runner/busy')
+  runnerBusy(@Req() request: Request, @Query('hold') hold?: string) {
+    const ip = request.socket.remoteAddress || '';
+    const local = ip === '::1' || ip.startsWith('127.') || ip.startsWith('::ffff:127.');
+    if (!local || request.headers['x-forwarded-for'] || request.headers['cf-connecting-ip'] || request.headers.forwarded) throw new ForbiddenException();
+    return this.portal.runnerBusy(hold === '1');
+  }
+
   /** Máy chạy hỏi việc: trả lượt chờ lâu nhất (kèm mật khẩu, máy chủ xóa ngay sau khi giao) hoặc null. */
   @StaffOnly()
   @Post('runner/claim')
-  runnerClaim() {
-    return this.portal.runnerClaim();
+  runnerClaim(@Body() body: { fetchMode?: string }) {
+    // fetchMode: cách máy chạy sẽ lấy lượt này — 'detail' thì hóa đơn phiên đã xem chi tiết cũng bỏ qua.
+    return this.portal.runnerClaim(body?.fetchMode === 'detail');
   }
 
   @StaffOnly()
   @Post('runner/:id/progress')
-  runnerProgress(@Param('id') id: string, @Body() body: { phase?: string; done?: number; total?: number }) {
+  runnerProgress(@Param('id') id: string, @Body() body: { phase?: string; done?: number; total?: number; lines?: unknown[] }) {
     return this.portal.runnerProgress(id, body || {});
   }
 
@@ -98,7 +112,7 @@ export class TaxPortalController {
 
   @StaffOnly()
   @Post('runner/:id/finish')
-  runnerFinish(@Param('id') id: string, @Body() body: { ok?: boolean; error?: string; summary?: string }) {
+  runnerFinish(@Param('id') id: string, @Body() body: { ok?: boolean; error?: string; summary?: string; lines?: unknown[] }) {
     return this.portal.runnerFinish(id, body || {});
   }
 
@@ -106,6 +120,15 @@ export class TaxPortalController {
   @Get('queue')
   queue() {
     return this.portal.queueList();
+  }
+
+  /**
+   * Nhật ký một lượt máy chạy (đang chạy / chờ / vừa xong) từ dòng số after — trang Máy chạy ở tab / máy khác, hay sau F5,
+   * vẫn xem được quá trình chạy. Quản trị, quản lý, hoặc người đẩy lượt.
+   */
+  @Get('queue/:id/log')
+  queueLog(@CurrentUser() user: UserView, @Param('id') id: string, @Query('after') after?: string) {
+    return this.portal.runnerLog(id, Number(after) || 0, { id: user.id, staff: isStaff(user) });
   }
 
   /** Quản trị viên dừng một lượt trong hàng (đang chờ hoặc đang chạy) để không nghẽn các đơn vị sau. */
@@ -131,6 +154,32 @@ export class TaxPortalController {
   @Put('fetch-mode')
   setFetchMode(@Body() body: { mode?: string }) {
     return this.portal.setFetchMode(body?.mode);
+  }
+
+  /** Có bỏ qua hóa đơn phiên công ty đã lấy từ trước không (mặc định có). Ai cũng đọc được. */
+  @Get('skip-fetched')
+  async skipFetched() {
+    return { skip: await this.portal.getSkipFetched() };
+  }
+
+  /** Quản trị bật / tắt bỏ qua hóa đơn đã lấy (tắt = lấy lại hết từ cổng). */
+  @AdminOnly()
+  @Put('skip-fetched')
+  setSkipFetched(@Body() body: { skip?: boolean }) {
+    return this.portal.setSkipFetched(body?.skip);
+  }
+
+  /** Thẻ "Không có XML" có hiện với nhân viên không (mặc định có). Ai cũng đọc được; admin luôn thấy thẻ. */
+  @Get('show-no-xml')
+  async showNoXml() {
+    return { show: await this.portal.getShowNoXml() };
+  }
+
+  /** Quản trị bật / tắt thẻ "Không có XML" trên giao diện nhân viên. */
+  @AdminOnly()
+  @Put('show-no-xml')
+  setShowNoXml(@Body() body: { show?: boolean }) {
+    return this.portal.setShowNoXml(body?.show);
   }
 
   /** Quản trị chuyển chế độ lấy hóa đơn. */

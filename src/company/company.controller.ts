@@ -100,9 +100,9 @@ export class CompanyController {
   /** Danh sách hàng hóa, dịch vụ (đường dẫn riêng, không nhầm với loại đối tượng). */
   @Post(':id/catalog-items')
   @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
-  importItems(@Param('id') id: string, @UploadedFile() file: Express.Multer.File) {
+  importItems(@Param('id') id: string, @UploadedFile() file: Express.Multer.File, @Body('mode') mode?: string) {
     if (!file) throw new BadRequestException('Vui lòng chọn file danh sách hàng hóa, dịch vụ.');
-    return this.companyService.importItems(id, file);
+    return this.companyService.importItems(id, file, mode === 'append');
   }
 
   @Post(':id/catalog/:kind')
@@ -111,18 +111,19 @@ export class CompanyController {
     @Param('id') id: string,
     @Param('kind') kind: string,
     @UploadedFile() file: Express.Multer.File,
+    @Body('mode') mode?: string,
   ) {
     if (!file) throw new BadRequestException('Vui lòng chọn file danh mục.');
     const kinds = { customers: 'CUSTOMER', suppliers: 'SUPPLIER', employees: 'EMPLOYEE' } as const;
     if (!(kind in kinds)) throw new BadRequestException('Loại danh mục không hợp lệ.');
-    return this.companyService.importCatalog(id, kinds[kind as keyof typeof kinds], file);
+    return this.companyService.importCatalog(id, kinds[kind as keyof typeof kinds], file, mode === 'append');
   }
 
   @Post(':id/bank-accounts')
   @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
-  importBankAccounts(@Param('id') id: string, @UploadedFile() file: Express.Multer.File) {
+  importBankAccounts(@Param('id') id: string, @UploadedFile() file: Express.Multer.File, @Body('mode') mode?: string) {
     if (!file) throw new BadRequestException('Vui lòng chọn file danh sách tài khoản ngân hàng.');
-    return this.companyService.importBankAccounts(id, file);
+    return this.companyService.importBankAccounts(id, file, mode === 'append');
   }
 
   @Post(':id/ledger/:kind')
@@ -131,10 +132,11 @@ export class CompanyController {
     @Param('id') id: string,
     @Param('kind') kind: string,
     @UploadedFile() file: Express.Multer.File,
+    @Body('mode') mode?: string,
   ) {
     if (!file) throw new BadRequestException('Vui lòng chọn file.');
     if (kind !== 'sales' && kind !== 'purchases') throw new BadRequestException('Loại sổ không hợp lệ.');
-    return this.companyService.importLedger(id, kind === 'sales' ? 'SALES' : 'PURCHASES', file);
+    return this.companyService.importLedger(id, kind === 'sales' ? 'SALES' : 'PURCHASES', file, mode === 'append');
   }
 
   /** Lưu danh mục sửa trên bảng: customers, suppliers, employees, bank-accounts, sales, purchases, items. */

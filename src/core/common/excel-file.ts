@@ -66,6 +66,8 @@ export async function loadUploadedWorkbook(file: Express.Multer.File) {
   const workbook = new ExcelJS.Workbook();
   try {
     await workbook.xlsx.load(xlsxBuffer as unknown as ExcelJS.Buffer);
+    // Tệp đuôi .xls / .xlsx nhưng ruột là ODS (mẫu danh mục ASP): ExcelJS không lỗi mà ra 0 sheet → để SheetJS đọc lại bên dưới.
+    if (!workbook.worksheets.length) throw new Error('không có sheet dữ liệu');
     return workbook;
   } catch (error) {
     // ExcelJS lỗi với một số tệp .xlsx (hình vẽ, đối tượng nhúng…): thử cho SheetJS đọc rồi ghi lại bản .xlsx sạch (chỉ dữ liệu).

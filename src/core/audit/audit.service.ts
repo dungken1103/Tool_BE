@@ -42,6 +42,8 @@ const COALESCE_MINUTES = 10;
 const KEEP_DAYS = 365;
 
 /** Nhật ký thao tác: ai làm gì, lúc nào, trên đối tượng nào. */
+export interface AuditFilter { limit?: number; userId?: number; action?: string; entityType?: string; entityId?: string; search?: string; failedOnly?: boolean }
+
 @Injectable()
 export class AuditService implements OnModuleInit {
   private readonly logger = new Logger(AuditService.name);
@@ -123,7 +125,16 @@ export class AuditService implements OnModuleInit {
     }
   }
 
-  async list(filter: { limit?: number; userId?: number; action?: string; entityType?: string; entityId?: string; search?: string }) {
+  async list(filter: AuditFilter) {
+    return (await this.query(filter, false)).rows;
+  }
+
+  /** Một trang nhật ký (mới nhất trước) + tổng số dòng khớp bộ lọc — để phân trang. */
+  async page(filter: AuditFilter, offset: number) {
+    return this.query({ ...filter, offset }, true);
+  }
+
+  private async query(filter: AuditFilter & { offset?: number }, withTotal: boolean): Promise<{ rows: AuditRow[]; total: number }> {
     const where: string[] = [];
     const params: unknown[] = [];
     /** `sql` dùng "$" làm chỗ giữ tham số; mỗi "$" được thay bằng $n của cùng một giá trị. */
@@ -136,12 +147,15 @@ export class AuditService implements OnModuleInit {
     if (filter.entityType) add('entity_type = $', filter.entityType);
     if (filter.entityId) add('entity_id = $', filter.entityId);
     if (filter.search) add('(summary ILIKE $ OR user_email ILIKE $ OR ip ILIKE $ OR mac ILIKE $ OR device ILIKE $)', `%${filter.search}%`);
-    params.push(Math.min(Math.max(filter.limit || 200, 1), 1000));
+    if (filter.failedOnly) where.push('success = false');
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const total = withTotal ? Number((await this.pool.query(`SELECT count(*)::int AS n FROM audit_logs ${whereSql}`, params)).rows[0]?.n || 0) : 0;
+    const listParams = [...params, Math.min(Math.max(filter.limit || 200, 1), 1000), Math.max(0, Math.floor(filter.offset || 0))];
     const { rows } = await this.pool.query(
-      `SELECT * FROM audit_logs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY at DESC LIMIT $${params.length}`,
-      params,
+      `SELECT * FROM audit_logs ${whereSql} ORDER BY at DESC, id DESC LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+      listParams,
     );
-    return rows.map((row): AuditRow => ({
+    return { total, rows: rows.map((row): AuditRow => ({
       id: Number(row.id),
       at: row.at.toISOString(),
       userId: row.user_id,
@@ -156,7 +170,7 @@ export class AuditService implements OnModuleInit {
       success: row.success,
       count: row.count,
       detail: row.detail,
-    }));
+    })) };
   }
 
   /** Lần sửa cuối của một đối tượng (vd công ty): ai, lúc nào, làm gì. */

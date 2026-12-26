@@ -2,9 +2,9 @@ import { Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/com
 import { DatabaseService } from '../database/database.service';
 
 /** Các card trên trang chủ và trạng thái mặc định khi admin chưa gạt lần nào (bản thử nghiệm: ẩn). */
-const DEFAULTS = { statement: true, invoices: true, invoiceSync: false, labor: false, compare: true };
+const DEFAULTS = { statement: true, invoices: true, invoiceSync: false, labor: false, compare: true, stockIssue: false };
 /** Card nào hiện trên trang chủ của tài khoản admin (cài ở menu Tính năng). Hóa đơn điện tử mặc định ẩn: code vẫn giữ, chỉ không hiện giao diện. */
-const ADMIN_DEFAULTS = { statement: true, invoices: false, invoiceSync: true, labor: true, compare: true };
+const ADMIN_DEFAULTS = { statement: true, invoices: false, invoiceSync: true, labor: true, compare: true, stockIssue: true };
 type FeatureId = keyof typeof DEFAULTS;
 
 const isFeature = (id: string): id is FeatureId => Object.keys(DEFAULTS).includes(id);

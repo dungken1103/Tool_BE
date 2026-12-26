@@ -39,6 +39,7 @@ export function salesRows(invoices: PortalInvoice[], options: SalesOptions): Vou
     const rate = currency === 'VND' ? 1 : invoice.extra?.exchangeRate ?? null;
     const converted = (value: number | null) => (value === null || rate === null ? null : Math.round(value * rate));
     const buyer = invoice.buyerName || invoice.extra?.buyerPerson || '';
+    const buyerIdNumber = invoice.extra?.buyerCitizenId || invoice.extra?.buyerIdNumber || '';
     const header: VoucherRow = {
       paymentMethod: options.paymentMethod || 'Chưa thu tiền',
       withStockOut: stockOut ? 'Có' : 'Không',
@@ -55,7 +56,11 @@ export function salesRows(invoices: PortalInvoice[], options: SalesOptions): Vou
       invoiceSeries: invoice.khhdon,
       invoiceNo: /^\d+$/.test(invoice.shdon) ? invoice.shdon.padStart(8, '0') : invoice.shdon,
       invoiceDate: invoice.issueDate,
-      customerCode: options.customerCodes?.[(invoice.buyerTaxCode || '').replace(/\D/g, '')] || '',
+      // Khách là cá nhân: hóa đơn để số CCCD ở ô riêng, không ở MST người mua → tra mã theo MST, không có thì theo CCCD.
+      customerCode: options.customerCodes?.[(invoice.buyerTaxCode || '').replace(/\D/g, '')]
+        || options.customerCodes?.[buyerIdNumber.replace(/\D/g, '')] || '',
+      buyerIdNumber,
+      invoiceBuyerCode: invoice.extra?.buyerCode || '',
       customerName: buyer,
       address: invoice.extra?.buyerAddress || '',
       taxCode: invoice.buyerTaxCode,

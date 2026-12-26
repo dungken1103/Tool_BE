@@ -32,6 +32,32 @@ const HEADER_PATTERNS: [CatalogField, RegExp][] = [
   ['phone', /điện thoại/i],
 ];
 
+type ItemField = 'code' | 'name' | 'unit' | 'altUnit';
+
+/**
+ * Tiêu đề cột của mọi kiểu file danh sách hàng hóa (SME, AMIS, ASP, file mẫu nhập): thử lần lượt, người dùng không phải chọn kiểu.
+ * SME xuất "ĐVT chính"; AMIS / ASP xuất "Đơn vị tính chính"; file mẫu có thêm dấu "(*)" (đã bỏ trước khi so).
+ */
+const ITEM_NOUN = '( (vật tư|hàng hóa|hàng|sản phẩm|dịch vụ|vthh|vt|hh)([ ,/]+(vật tư|hàng hóa|dịch vụ))*)?';
+const ITEM_PATTERNS: [ItemField, RegExp][] = [
+  ['code', new RegExp(`^mã${ITEM_NOUN}$`, 'i')],
+  ['name', new RegExp(`^tên${ITEM_NOUN}$`, 'i')],
+  ['unit', /^(đơn vị tính|đơn vị|đvt) chính$/i],
+  ['unit', /^(đơn vị tính|đvt)$/i],
+  ['altUnit', /^(đơn vị( tính)?|đvt) chuyển đổi$/i],
+];
+/** Tiêu đề về một dạng: bỏ "(*)", khoảng trắng thừa / xuống dòng, dấu tổ hợp. */
+const plainTitle = (value: string) => value.normalize('NFC').replace(/\(\s*\*\s*\)|\*/g, '').replace(/\s+/g, ' ').trim();
+
+/** Cột của danh sách hàng hóa trên một dòng tiêu đề; null khi dòng không đủ mã, tên, đơn vị tính. */
+function itemColumns(row: ExcelJS.Row): Partial<Record<ItemField, number>> | null {
+  const titles: [string, number][] = [];
+  row.eachCell((cell, column) => { titles.push([plainTitle(cellText(cell)), column]); });
+  const found: Partial<Record<ItemField, number>> = {};
+  for (const [field, pattern] of ITEM_PATTERNS) found[field] ??= titles.find(([title]) => pattern.test(title))?.[1];
+  return found.code && found.name && found.unit ? found : null;
+}
+
 /** Dòng tổng cuối danh mục ("Tổng"); không nhầm với tên "TỔNG CÔNG TY …". */
 const TOTAL_ROW = /^tổng( cộng)?$/i;
 
@@ -88,6 +114,25 @@ export interface TaxLookup {
   status?: string;
   /** Không hỏi được dịch vụ tra cứu (mất mạng…): khác với "không có MST này". */
   unavailable?: boolean;
+}
+
+/** Gộp danh sách: dòng mới trùng khóa thay dòng cũ tại chỗ, dòng mới khác khóa thêm vào cuối, dòng cũ còn lại giữ nguyên. */
+function mergeBy<T>(existing: T[], incoming: T[], keyOf: (item: T) => string): T[] {
+  const fresh = new Map<string, T>();
+  for (const item of incoming) {
+    const key = keyOf(item);
+    if (key && !fresh.has(key)) fresh.set(key, item);
+  }
+  const used = new Set<string>();
+  const merged = existing.map((item) => {
+    const key = keyOf(item);
+    const replacement = fresh.get(key);
+    if (!replacement) return item;
+    used.add(key);
+    return replacement;
+  });
+  for (const [key, item] of fresh) if (!used.has(key)) merged.push(item);
+  return merged;
 }
 
 @Injectable()
@@ -252,10 +297,15 @@ export class CompanyService {
   }
 
   /** Nhập danh mục từ file Excel; đối tượng tự thêm trước đó mà chưa có trong file vẫn được giữ lại. */
-  async importCatalog(id: string, kind: ObjectKind, file: Express.Multer.File) {
+  /** Nhập file danh mục. `append`: nhập thêm — trùng mã thì cập nhật dòng cũ, dòng cũ không có trong file giữ nguyên; không thì thay toàn bộ. */
+  async importCatalog(id: string, kind: ObjectKind, file: Express.Multer.File, append = false) {
     const imported = await this.parseCatalog(await loadUploadedWorkbook(file), kind);
     return this.update(id, (company) => {
       const key = kind === 'CUSTOMER' ? 'customers' : kind === 'SUPPLIER' ? 'suppliers' : 'employees';
+      if (append) {
+        company[key] = mergeBy(company[key], imported, (item) => item.code.trim().toUpperCase());
+        return;
+      }
       const keptNew = company[key].filter(
         (item) => item.isNew && !imported.some((other) => sameCode(other.code, item.code)),
       );
@@ -264,10 +314,10 @@ export class CompanyService {
   }
 
   /** Nhập "Danh sách hàng hóa, dịch vụ" (mã, tên, ĐVT chính, ĐVT chuyển đổi); thay toàn bộ danh mục cũ. */
-  async importItems(id: string, file: Express.Multer.File) {
+  async importItems(id: string, file: Express.Multer.File, append = false) {
     const items = this.parseItems(await loadUploadedWorkbook(file));
     return this.update(id, (company) => {
-      company.items = items;
+      company.items = append ? mergeBy(company.items || [], items, (item) => item.code.trim().toUpperCase()) : items;
     });
   }
 
@@ -377,10 +427,10 @@ export class CompanyService {
   }
 
   /** Nhập "Danh sách tài khoản ngân hàng" của công ty (thay toàn bộ danh sách cũ). */
-  async importBankAccounts(id: string, file: Express.Multer.File) {
+  async importBankAccounts(id: string, file: Express.Multer.File, append = false) {
     const accounts = this.parseBankAccounts(await loadUploadedWorkbook(file));
     return this.update(id, (company) => {
-      company.bankAccounts = accounts;
+      company.bankAccounts = append ? mergeBy(company.bankAccounts || [], accounts, (account) => account.accountNumber.replace(/\s+/g, '')) : accounts;
     });
   }
 
@@ -423,9 +473,13 @@ export class CompanyService {
   }
 
   /** Nhập danh sách chứng từ Bán hàng / Mua hàng (thay toàn bộ danh sách cũ cùng loại). */
-  async importLedger(id: string, kind: LedgerKind, file: Express.Multer.File) {
-    const entries = await this.parseLedger(await loadUploadedWorkbook(file));
+  async importLedger(id: string, kind: LedgerKind, file: Express.Multer.File, append = false) {
+    const parsed = await this.parseLedger(await loadUploadedWorkbook(file));
     return this.update(id, (company) => {
+      // Nhập thêm sổ: cùng ngày, số chứng từ, số hóa đơn, tên, tiền thì là một dòng (dòng trong file mới thay dòng cũ).
+      const ledgerKey = (entry: { date: string; voucherNo: string; invoiceNo: string; name: string; total: number }) =>
+        [entry.date, entry.voucherNo, entry.invoiceNo, entry.name, entry.total].join('|').toUpperCase();
+      const entries = append ? mergeBy(kind === 'SALES' ? company.sales : company.purchases, parsed, ledgerKey) : parsed;
       if (kind === 'SALES') {
         company.sales = entries;
         return;
@@ -524,6 +578,10 @@ export class CompanyService {
       if (found.has('code') && found.has('name')) {
         headerRow = rowNumber;
         found.forEach((column, field) => columns.set(field, column));
+        // Danh sách hàng hóa cũng có "Mã", "Tên": đẩy nhầm chỗ thì báo, không biến mặt hàng thành khách hàng / nhà cung cấp.
+        if (!found.has('taxCode') && !found.has('address') && itemColumns(row)) {
+          throw new BadRequestException('Đây là danh sách hàng hóa, dịch vụ. Hãy nhập ở mục "Hàng hóa, dịch vụ".');
+        }
       }
     }
     if (!headerRow) {
@@ -544,25 +602,17 @@ export class CompanyService {
   }
 
   private parseItems(workbook: ExcelJS.Workbook): CatalogItem[] {
-    const sheet = workbook.worksheets[0];
-    if (!sheet) throw new BadRequestException('File không có sheet dữ liệu.');
-    let headerRow = 0;
-    const columns: Partial<Record<'code' | 'name' | 'unit' | 'altUnit', number>> = {};
-    for (let rowNumber = 1; rowNumber <= Math.min(sheet.rowCount, 15) && !headerRow; rowNumber += 1) {
-      const found: typeof columns = {};
-      sheet.getRow(rowNumber).eachCell((cell, column) => {
-        const title = cellText(cell);
-        if (/^mã$/i.test(title)) found.code ??= column;
-        else if (/^tên$/i.test(title)) found.name ??= column;
-        else if (/^đơn vị tính( chính)?$/i.test(title)) found.unit ??= column;
-        else if (/^đơn vị chuyển đổi$/i.test(title)) found.altUnit ??= column;
-      });
-      if (found.code && found.name && found.unit) {
-        headerRow = rowNumber;
-        Object.assign(columns, found);
+    if (!workbook.worksheets.length) throw new BadRequestException('File không có sheet dữ liệu.');
+    let header: { sheet: ExcelJS.Worksheet; row: number; columns: Partial<Record<ItemField, number>> } | undefined;
+    for (const sheet of workbook.worksheets) {
+      for (let row = 1; row <= Math.min(sheet.rowCount, 20) && !header; row += 1) {
+        const columns = itemColumns(sheet.getRow(row));
+        if (columns) header = { sheet, row, columns };
       }
+      if (header) break;
     }
-    if (!headerRow) throw new BadRequestException('Không tìm thấy dòng tiêu đề có cột "Mã", "Tên" và "Đơn vị tính chính".');
+    if (!header) throw new BadRequestException('Không tìm thấy dòng tiêu đề có cột "Mã", "Tên" và "Đơn vị tính chính" (hoặc "ĐVT chính"). File này có thể không phải danh sách hàng hóa, dịch vụ.');
+    const { sheet, row: headerRow, columns } = header;
     const items: CatalogItem[] = [];
     for (let rowNumber = headerRow + 1; rowNumber <= sheet.rowCount; rowNumber += 1) {
       const row = sheet.getRow(rowNumber);

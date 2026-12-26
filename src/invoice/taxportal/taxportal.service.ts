@@ -1,5 +1,5 @@
 import { byIssueDate } from './purchase-voucher';
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { DatabaseService } from '../../core/database/database.service';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
@@ -40,6 +40,8 @@ const RUNNER_ONLINE_MS = 3 * 60_000;
 const MAX_LIST_PAGES = 400;
 /** Lượt đang chờ / đang chạy được giữ tối đa 24 giờ (chạy qua đêm); lượt đã xong giữ JOB_TTL_MS. */
 const ACTIVE_TTL_MS = 24 * 60 * 60_000;
+/** Sắp đổi bản: ngừng nhận lượt mới tối đa chừng này (sao lưu + tắt web); đổi xong web khởi động lại là hết. */
+const UPDATE_HOLD_MS = 20 * 60_000;
 
 /** Việc giao cho máy chạy: thông số + MẬT KHẨU (chỉ trong RAM, giao xong là xóa). */
 interface RunnerTask { password: string; kinds: InvoiceKind[]; from: string; to: string; check: string }
@@ -231,7 +233,30 @@ export interface PortalJob {
   lastSeen?: number;
   /** Lần cuối lượt máy chạy có tiến triển (dòng tiến độ đổi / thêm hóa đơn) — để cắt lượt kẹt (runner-watch.ts). */
   lastProgressAt?: number;
+  /** Máy chạy: số lần đã gửi hóa đơn về (0 = chưa lưu gì vào phiên → xong lượt không chụp bản). */
+  imported?: number;
+  /** Máy chạy: khoảng ngày, cách lấy, có bỏ qua hóa đơn đã lấy — ghi vào bản của phiên khi xong lượt. */
+  rangeText?: string;
+  fetchMode?: 'xml' | 'detail';
+  skipFetched?: boolean;
+  /** Đã chụp bản cho lượt này (chỉ chụp 1 lần dù vừa báo xong vừa bị cắt). */
+  versioned?: boolean;
+  /**
+   * Nhật ký của lượt máy chạy: các dòng thanh đồng bộ hiện (máy chạy gửi kèm nhịp báo) + việc máy chủ làm (nhận, lưu, xong / lỗi).
+   * Ai mở trang Máy chạy ở tab / máy khác cũng xem được; xong lượt thì lưu kèm bản của phiên. Giữ tối đa RUNNER_LOG_MAX dòng cuối.
+   */
+  log?: { at: number; text: string }[];
+  /** Số dòng đầu đã bỏ (vượt RUNNER_LOG_MAX) — số thứ tự dòng = logBase + vị trí. */
+  logBase?: number;
+  /** Lúc lượt kết thúc (xong / lỗi / bị dừng / bị cắt). */
+  finishedAt?: number;
 }
+
+/** Nhật ký một lượt máy chạy giữ tối đa chừng này dòng (bỏ dòng cũ nhất). */
+const RUNNER_LOG_MAX = 5000;
+
+/** Lượt máy chạy kết thúc (xong / lỗi / bị cắt) mà đã lưu hóa đơn vào phiên → phiên chụp một bản. */
+export interface RunFinished { ok: boolean; summary: string; fetchMode?: string; skipFetched?: boolean; log?: string }
 
 interface PortalSession {
   token: string;
@@ -311,7 +336,10 @@ export class TaxPortalService {
   private readonly runnerTasks = new Map<string, RunnerTask>();
   /** Hóa đơn đã có XML mà máy chạy đã gửi về, theo lượt (để lần chạy lại bỏ qua): id lượt → loại → khóa. */
   private readonly runnerKeys = new Map<string, Record<InvoiceKind, Set<string>>>();
+  /** Lượt máy chạy lấy bằng "chỉ xem chi tiết" (hóa đơn đã xem được chi tiết cũng tính là đã lấy). */
+  private readonly runnerDetail = new Set<string>();
   private runnerSeenAt = 0;
+  private updateHoldUntil = 0;
   /** Số hóa đơn phiên công ty đã có XML lúc máy chạy nhận lượt (để job.done chỉ đếm phần lấy thêm). */
   private readonly runnerBase = new Map<string, number>();
   /** Xong một lượt (có công ty + năm) → tự lưu kết quả vào phiên. InvoiceSessionsService đăng ký hàm này lúc bật máy
@@ -321,9 +349,78 @@ export class TaxPortalService {
     this.onJobComplete = handler;
   }
   /** Hóa đơn đã có XML trong phiên công ty-năm (khóa MST|ký hiệu|số theo loại) — đăng ký giống onJobComplete. */
-  private sessionKeys?: (companyId: string, year: number) => Promise<{ purchase: string[]; sold: string[] }>;
-  setSessionKeysHandler(handler: (companyId: string, year: number) => Promise<{ purchase: string[]; sold: string[] }>) {
+  private sessionKeys?: (companyId: string, year: number, detail: boolean) => Promise<{ purchase: string[]; sold: string[] }>;
+  setSessionKeysHandler(handler: (companyId: string, year: number, detail: boolean) => Promise<{ purchase: string[]; sold: string[] }>) {
     this.sessionKeys = handler;
+  }
+
+  /** Lượt máy chạy kết thúc (đã lưu hóa đơn) → InvoiceSessionsService chụp một bản của phiên. Đăng ký giống onJobComplete. */
+  private onRunFinished?: (job: PortalJob, outcome: RunFinished) => Promise<void>;
+  setRunFinishedHandler(handler: (job: PortalJob, outcome: RunFinished) => Promise<void>) {
+    this.onRunFinished = handler;
+  }
+  /** Dòng nhật ký máy chạy gửi: chữ, hoặc { at: giờ máy chạy (ms), text } — giờ lệch quá 10 phút thì lấy giờ máy chủ. */
+  private addLogItem(job: PortalJob, item: unknown) {
+    if (typeof item === 'string') return this.addLog(job, item);
+    const line = item as { at?: unknown; text?: unknown } | null;
+    if (!line || typeof line.text !== 'string') return;
+    const at = Number(line.at);
+    this.addLog(job, line.text, Number.isFinite(at) && Math.abs(at - Date.now()) < 10 * 60_000 ? at : undefined);
+  }
+
+  /** Thêm dòng vào nhật ký lượt máy chạy. */
+  private addLog(job: PortalJob, text: string, at = Date.now()) {
+    const line = text.replace(/\s+$/g, '').slice(0, 1000);
+    if (!line) return;
+    job.log = job.log || [];
+    job.log.push({ at, text: line });
+    if (job.log.length > RUNNER_LOG_MAX) {
+      const drop = job.log.length - RUNNER_LOG_MAX;
+      job.log.splice(0, drop);
+      job.logBase = (job.logBase || 0) + drop;
+    }
+  }
+
+  /** Nhật ký lượt dạng chữ (giờ Việt Nam + nội dung) — để lưu kèm bản của phiên. */
+  runnerLogText(job: PortalJob) {
+    const time = (at: number) => new Date(at + 7 * 3600_000).toISOString().slice(11, 19);
+    return (job.logBase ? `(… bỏ ${job.logBase} dòng đầu)\n` : '') + (job.log || []).map((line) => `${time(line.at)}  ${line.text}`).join('\n');
+  }
+
+  /**
+   * Xem nhật ký một lượt máy chạy (đang chạy / chờ / vừa xong) từ dòng số after trở đi. Ai mở trang Máy chạy ở tab / máy
+   * khác cũng xem được, không phụ thuộc trang đang chạy lượt (F5 trang đó cũng không mất).
+   */
+  runnerLog(id: string, after = 0, viewer?: { id: number; staff: boolean }) {
+    const job = this.jobs.get(id);
+    if (!job || !job.runner) throw new NotFoundException('Không tìm thấy lượt (có thể đã hết hạn — lượt xong giữ 3 giờ; nhật ký vẫn lưu kèm bản của phiên).');
+    // Nhật ký có tên người bán / số hóa đơn → chỉ quản trị, quản lý và người đẩy lượt xem.
+    if (viewer && !viewer.staff && job.ownerId !== viewer.id) throw new ForbiddenException('Chỉ quản trị, quản lý hoặc người đẩy lượt này xem được nhật ký.');
+    const base = job.logBase || 0;
+    const log = job.log || [];
+    const from = Math.max(0, Math.floor(Number(after) || 0) - base);
+    return {
+      id: job.id,
+      status: job.status,
+      phase: job.phase,
+      companyName: job.companyName || '',
+      username: job.username || '',
+      startedAt: job.startedAt ? new Date(job.startedAt).toISOString() : undefined,
+      finishedAt: job.finishedAt ? new Date(job.finishedAt).toISOString() : undefined,
+      skippedLines: Math.max(0, base - (Math.floor(Number(after) || 0))),
+      lines: log.slice(from).map((line, index) => ({ n: base + from + index, at: new Date(line.at).toISOString(), text: line.text })),
+      next: base + log.length,
+    };
+  }
+
+  /** Gọi chụp bản đúng 1 lần cho lượt máy chạy (chỉ khi đã gửi hóa đơn về); lỗi chụp không làm hỏng việc báo xong. */
+  private versionRunnerJob(job: PortalJob, ok: boolean, detail: string) {
+    if (job.versioned || !job.imported || !this.onRunFinished || !job.companyId || job.year == null) return;
+    job.versioned = true;
+    const mode = job.fetchMode === 'detail' ? 'chỉ xem chi tiết' : 'tải XML';
+    const result = /^(Xong|Lỗi)\b/.test(detail) ? detail : `${ok ? 'Xong' : 'Lỗi'}: ${detail}`; // câu của máy chạy đã có "Xong: …"
+    const summary = [job.rangeText, mode, job.skipFetched === false ? 'lấy lại hết' : '', result].filter(Boolean).join(' · ');
+    void this.onRunFinished(job, { ok, summary, fetchMode: job.fetchMode, skipFetched: job.skipFetched, log: this.runnerLogText(job) }).catch(() => undefined);
   }
 
   constructor(private readonly database: DatabaseService) {}
@@ -359,6 +456,47 @@ export class TaxPortalService {
       [mode],
     );
     return { mode };
+  }
+
+  // Bỏ qua hóa đơn phiên công ty ĐÃ lấy từ trước (admin bật / tắt, mặc định bật như cũ). Tắt = lấy lại hết từ cổng rồi
+  // GỘP vào phiên như mọi lượt (KHÔNG xóa gì): so với bản đã có, trường nào khác thì ghi Lịch sử thay đổi. Lâu hơn, cổng dễ
+  // chặn hơn. Bật thì hóa đơn bị bỏ qua vẫn được cập nhật trạng thái (thay thế / điều chỉnh / hủy…), kết quả kiểm tra, tiền…
+  // theo dòng danh sách cổng và ghi lịch sử. Lần chạy lại TRONG cùng một lượt vẫn luôn bỏ qua phần lượt đó vừa lấy.
+  async getSkipFetched(): Promise<boolean> {
+    try {
+      const { rows } = await this.database.pool.query<{ value: string }>(`SELECT value FROM app_settings WHERE key = 'invoiceSkipFetched'`);
+      return rows[0]?.value !== 'off';
+    } catch {
+      return true;
+    }
+  }
+
+  async setSkipFetched(value: unknown): Promise<{ skip: boolean }> {
+    const skip = value !== false;
+    await this.database.pool.query(
+      `INSERT INTO app_settings (key, value) VALUES ('invoiceSkipFetched', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [skip ? 'on' : 'off'],
+    );
+    return { skip };
+  }
+
+  /** Thẻ "Không có XML" có hiện với nhân viên không (admin luôn thấy). Mặc định hiện; lỗi đọc → hiện như cũ. */
+  async getShowNoXml(): Promise<boolean> {
+    try {
+      const { rows } = await this.database.pool.query<{ value: string }>(`SELECT value FROM app_settings WHERE key = 'invoiceShowNoXml'`);
+      return rows[0]?.value !== 'off';
+    } catch {
+      return true;
+    }
+  }
+
+  async setShowNoXml(value: unknown): Promise<{ show: boolean }> {
+    const show = value !== false;
+    await this.database.pool.query(
+      `INSERT INTO app_settings (key, value) VALUES ('invoiceShowNoXml', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [show ? 'on' : 'off'],
+    );
+    return { show };
   }
 
   async setSyncMode(value: unknown): Promise<{ mode: 'client' | 'server' }> {
@@ -410,6 +548,7 @@ export class TaxPortalService {
     const to = this.parseDay(input.to);
     if (!from || !to || from > to) throw new BadRequestException('Khoảng ngày không hợp lệ.');
     if ((to.getTime() - from.getTime()) / 86400000 > 366) throw new BadRequestException('Mỗi lần lấy tối đa 12 tháng.');
+    this.assertNotUpdating();
     this.cleanup();
     const job: PortalJob = {
       id: randomUUID(), ownerId, status: 'QUEUED', phase: 'Đang xếp hàng chờ tới lượt…', done: 0, total: 0,
@@ -446,6 +585,7 @@ export class TaxPortalService {
     if ((to.getTime() - from.getTime()) / 86400000 > 366) throw new BadRequestException('Mỗi lần lấy tối đa 12 tháng.');
     if (!/^\d{10}(-\d{3})?$/.test(username)) throw new BadRequestException('Tài khoản HĐĐT phải là MST (10 số, chi nhánh thêm -3 số) — có thể trình duyệt đã tự điền email vào ô này.');
     if (!str(input.companyId) || !Number.isInteger(input.year)) throw new BadRequestException('Chọn công ty (và năm) để máy chủ lưu kết quả vào phiên.');
+    this.assertNotUpdating();
     // Cổng chặn đăng nhập gọi thẳng từ chương trình (F5, thử 15/12/2026) → KHÔNG đăng nhập ở đây.
     // Lượt xếp hàng chờ MÁY CHẠY: trang web mở trong Chrome thật trên máy chủ (có tiện ích đồng bộ) nhận về chạy
     // y như nhân viên bấm Đồng bộ. Mật khẩu chỉ nằm trong RAM tới lúc giao cho máy chạy, giao xong là xóa.
@@ -456,10 +596,11 @@ export class TaxPortalService {
       username, companyName: str(input.companyName) || undefined, submittedBy: str(user.name) || undefined,
       companyId: str(input.companyId), year: input.year,
     };
-    job.phase = this.runnerOnline() ? 'Đang xếp hàng chờ máy chạy…' : 'Đang chờ — máy chạy trên máy chủ chưa bật (nhờ quản trị mở trang "Máy chạy hóa đơn").';
+    job.phase = this.runnerOnline() ? 'Đang xếp hàng chờ máy chạy…' : 'Đang chờ — máy chạy trên máy chủ chưa bật (nhờ quản trị hoặc quản lý mở trang "Máy chạy hóa đơn").';
     this.jobs.set(job.id, job);
     this.runnerTasks.set(job.id, { password, kinds, from: str(input.from), to: str(input.to), check: str(input.check) || 'all' });
     this.waiting.push(job.id);
+    this.addLog(job, `[Máy chủ] ${job.submittedBy || 'Nhân viên'} đẩy lượt: ${job.companyName || `MST ${username}`} · ${kinds.map((kind) => (kind === 'purchase' ? 'mua vào' : 'bán ra')).join(' + ')} · ${str(input.from)} → ${str(input.to)}. ${job.phase}`);
     return this.view(job);
   }
 
@@ -511,7 +652,25 @@ export class TaxPortalService {
         total: job.total,
         createdAt: new Date(job.createdAt).toISOString(),
         startedAt: job.startedAt ? new Date(job.startedAt).toISOString() : undefined,
+        logLines: (job.logBase || 0) + (job.log?.length || 0),
       })),
+      // Lượt máy chạy vừa kết thúc (giữ 3 giờ trong bộ nhớ) — để bấm xem lại nhật ký; mới nhất trước.
+      recent: [...this.jobs.values()]
+        .filter((job) => job.runner && job.status !== 'RUNNING' && job.status !== 'QUEUED')
+        .sort((a, b) => (b.finishedAt || b.lastSeen || b.createdAt) - (a.finishedAt || a.lastSeen || a.createdAt))
+        .slice(0, 20)
+        .map((job) => ({
+          id: job.id,
+          companyName: job.companyName || '',
+          username: job.username || '',
+          submittedBy: job.submittedBy || '',
+          status: job.status,
+          phase: job.phase,
+          done: job.done,
+          startedAt: job.startedAt ? new Date(job.startedAt).toISOString() : undefined,
+          finishedAt: new Date(job.finishedAt || job.lastSeen || job.createdAt).toISOString(),
+          logLines: (job.logBase || 0) + (job.log?.length || 0),
+        })),
     };
   }
 
@@ -555,8 +714,12 @@ export class TaxPortalService {
       this.dequeue(id);
       job.status = 'CANCELLED';
       job.phase = 'Đã hủy khi đang chờ.';
+      job.finishedAt = Date.now();
+      if (job.runner) this.addLog(job, '[Máy chủ] Người đẩy đã hủy lượt khi đang chờ.');
     } else if (job.status === 'RUNNING') {
       job.status = 'CANCELLED'; // runSync tự dừng ở mốc kiểm tra kế tiếp; chỗ chạy được nhả khi nó kết thúc.
+      job.finishedAt = Date.now();
+      if (job.runner) this.addLog(job, '[Máy chủ] Người đẩy đã hủy lượt — máy chạy tự dừng ở nhịp báo kế tiếp (≤ 30 giây).');
     }
     return this.view(job);
   }
@@ -572,12 +735,15 @@ export class TaxPortalService {
     if (job.status !== 'QUEUED' && job.status !== 'RUNNING') return this.view(job);
     const reason = 'Quản trị viên đã dừng lượt này.';
     if (job.status === 'QUEUED') this.dequeue(id);
+    const wasRunning = job.status === 'RUNNING';
     job.status = 'CANCELLED';
     job.error = reason;
     job.phase = reason;
+    job.finishedAt = Date.now();
+    if (job.runner) this.addLog(job, `[Máy chủ] ${reason}${wasRunning ? ' Máy chạy tự dừng ở nhịp báo kế tiếp (≤ 30 giây).' : ''}`);
     if (job.runner) {
       this.running.delete(id);
-      this.runnerKeys.delete(id); this.runnerBase.delete(id);
+      this.runnerKeys.delete(id); this.runnerBase.delete(id); this.runnerDetail.delete(id);
     }
     this.pump();
     return this.view(job);
@@ -621,6 +787,24 @@ export class TaxPortalService {
     return job;
   }
 
+  /**
+   * Tự cập nhật (server-update.ps1 -Action auto) hỏi: còn lượt nào đang chạy / đang chờ không. Hàng chờ chỉ nằm trong bộ nhớ,
+   * đổi bản là mất → phải chờ hết. hold = sắp đổi bản: nếu đang rảnh thì ngừng nhận lượt mới một lúc (web khởi động lại là hết;
+   * đổi bản không thành thì tự hết hạn).
+   */
+  runnerBusy(hold = false) {
+    this.cleanup();
+    const running = this.running.size;
+    const waiting = this.waiting.filter((id) => this.jobs.get(id)?.status === 'QUEUED').length;
+    const busy = running + waiting > 0;
+    if (hold && !busy) this.updateHoldUntil = Date.now() + UPDATE_HOLD_MS;
+    return { busy, running, waiting };
+  }
+
+  private assertNotUpdating() {
+    if (Date.now() < this.updateHoldUntil) throw new ServiceUnavailableException('Máy chủ đang cập nhật phần mềm, chờ vài phút rồi đẩy lại lượt này.');
+  }
+
   /** Có lượt chờ máy chạy mà máy chạy đang tắt → trình canh trên máy chủ nên mở Chrome. */
   runnerNeed() {
     this.cleanup();
@@ -628,8 +812,11 @@ export class TaxPortalService {
     return { need: waiting && !this.runnerOnline(), waiting, runnerOnline: this.runnerOnline() };
   }
 
-  /** Máy chạy hỏi việc: giao lượt chờ lâu nhất (kèm mật khẩu — xóa khỏi máy chủ ngay sau khi giao). */
-  async runnerClaim() {
+  /**
+   * Máy chạy hỏi việc: giao lượt chờ lâu nhất (kèm mật khẩu — xóa khỏi máy chủ ngay sau khi giao).
+   * detail = máy chạy lấy bằng "chỉ xem chi tiết": hóa đơn đã xem được chi tiết cũng tính là đã lấy (bỏ qua như hóa đơn có XML).
+   */
+  async runnerClaim(detail = false) {
     this.runnerSeenAt = Date.now();
     this.cleanup();
     for (const id of this.waiting) {
@@ -643,11 +830,22 @@ export class TaxPortalService {
       job.lastSeen = Date.now();
       job.lastProgressAt = Date.now();
       job.phase = 'Máy chạy đã nhận, đang mở cổng thuế…';
-      // Bắt đầu từ các hóa đơn phiên công ty ĐÃ có XML (lượt trước, người khác lấy…) → máy chạy bỏ qua, chỉ lấy phần thiếu.
+      // Bắt đầu từ các hóa đơn phiên công ty ĐÃ lấy (có XML; chế độ chi tiết: cả đã xem chi tiết) → máy chạy bỏ qua, chỉ lấy phần thiếu.
       const keys = { purchase: new Set<string>(), sold: new Set<string>() };
-      if (this.sessionKeys && job.companyId && job.year != null) {
+      if (detail) this.runnerDetail.add(id);
+      const skipFetched = await this.getSkipFetched();
+      // Ghi vào bản của phiên khi xong lượt: khoảng ngày, loại, cách lấy, có bỏ qua hóa đơn đã lấy không.
+      const day = (iso: string) => iso.split('-').reverse().join('/');
+      const kinds = task.kinds.map((kind) => (kind === 'purchase' ? 'mua vào' : 'bán ra')).join(' + ');
+      job.rangeText = `${kinds} ${day(task.from)} – ${day(task.to)}`;
+      job.fetchMode = detail ? 'detail' : 'xml';
+      job.skipFetched = skipFetched;
+      job.imported = 0;
+      // Admin tắt "bỏ qua hóa đơn đã lấy" → danh sách bỏ qua để trống: lấy lại hết rồi gộp + so với bản cũ trong phiên
+      // (không xóa gì). Lần chạy lại trong lượt vẫn bỏ qua phần lượt này vừa lấy.
+      if (this.sessionKeys && job.companyId && job.year != null && skipFetched) {
         try {
-          const have = await this.sessionKeys(job.companyId, job.year);
+          const have = await this.sessionKeys(job.companyId, job.year, detail);
           for (const key of have.purchase) keys.purchase.add(key);
           for (const key of have.sold) keys.sold.add(key);
         } catch { /* không đọc được phiên → lấy lại hết, như trước */ }
@@ -655,14 +853,20 @@ export class TaxPortalService {
       this.runnerKeys.set(id, keys);
       this.runnerBase.set(id, keys.purchase.size + keys.sold.size);
       job.done = 0;
+      this.addLog(job, `[Máy chủ] Máy chạy đã nhận lượt: ${job.companyName || `MST ${job.username || '?'}`} · ${job.rangeText} · ${detail ? 'chỉ xem chi tiết' : 'tải XML'}`
+        + ` · ${skipFetched ? `bỏ qua ${keys.purchase.size + keys.sold.size} hóa đơn phiên đã lấy` : 'lấy lại hết (không bỏ qua hóa đơn đã lấy)'}.`);
       return { job: { id, username: job.username || '', companyName: job.companyName || '', ...task }, skip: this.runnerSkip(id) };
     }
     return { job: null };
   }
 
   /** Máy chạy báo tiến độ (cũng là "còn sống"); trả cancelled = người đẩy đã bấm hủy. */
-  runnerProgress(id: string, input: { phase?: string; done?: number; total?: number }) {
+  runnerProgress(id: string, input: { phase?: string; done?: number; total?: number; lines?: unknown }) {
     const job = this.runnerJob(id); // làm mới lastSeen TRƯỚC khi xét → máy chạy đang báo thì không bị coi là mất liên lạc
+    // Các dòng nhật ký mới của thanh đồng bộ (kể cả lúc lượt vừa bị dừng — dòng "Đã dừng." vẫn ghi).
+    if (Array.isArray(input?.lines)) {
+      for (const line of input.lines.slice(-3000)) this.addLogItem(job, line);
+    }
     this.cleanup(); // nhịp báo sống cũng là lúc xét lượt kẹt / quá giờ (kể cả của chính lượt này)
     if (job.status === 'RUNNING') {
       if (typeof input?.phase === 'string' && input.phase.trim()) {
@@ -688,15 +892,20 @@ export class TaxPortalService {
     this.jobs.delete(read.id as string);
     if (!temp) return { skip: this.runnerSkip(id), saved: job.done };
     if (this.onJobComplete) await this.onJobComplete({ ...temp, ownerId: job.ownerId, companyId: job.companyId, year: job.year });
+    job.imported = (job.imported || 0) + 1; // đã lưu vào phiên → xong lượt sẽ chụp bản
     const keys = this.runnerKeys.get(id);
+    const detail = this.runnerDetail.has(id);
     for (const invoice of temp.invoices) {
-      if (!temp.xml.has(invoiceKey(invoice)) || !keys) continue;
+      // Đã lấy = có XML; lượt "chỉ xem chi tiết" thì cả hóa đơn đã xem được chi tiết (kể cả hóa đơn không có dòng hàng).
+      const got = temp.xml.has(invoiceKey(invoice)) || (detail && (invoice.lines.length > 0 || !!invoice.detailFetched));
+      if (!got || !keys) continue;
       keys[invoice.kind].add(`${invoice.sellerTaxCode}|${invoice.khhdon}|${invoice.shdon}`);
     }
     // Chỉ đếm hóa đơn lượt này lấy thêm (không tính phần phiên đã có từ trước).
     const before = job.done;
     job.done = keys ? keys.purchase.size + keys.sold.size - (this.runnerBase.get(id) || 0) : job.done;
     if (isRunnerProgress(job.phase, job.phase, before, job.done)) job.lastProgressAt = Date.now();
+    this.addLog(job, `[Máy chủ] Đã lưu vào phiên công ty${temp.invoices.length ? ` ${temp.invoices.length} hóa đơn` : ''}${temp.listOnly?.length ? `${temp.invoices.length ? ',' : ''} ${temp.listOnly.length} dòng cập nhật trạng thái` : ''} — lượt này đã lấy thêm ${job.done} hóa đơn.`);
     return { skip: this.runnerSkip(id), saved: job.done };
   }
 
@@ -706,16 +915,28 @@ export class TaxPortalService {
   }
 
   /** Máy chạy xong một lượt (được / lỗi). */
-  runnerFinish(id: string, input: { ok?: boolean; error?: string; summary?: string }) {
+  runnerFinish(id: string, input: { ok?: boolean; error?: string; summary?: string; lines?: unknown }) {
     const job = this.runnerJob(id);
+    // Các dòng nhật ký cuối chưa kịp gửi theo nhịp báo.
+    if (Array.isArray(input?.lines)) {
+      for (const line of input.lines.slice(-3000)) this.addLogItem(job, line);
+    }
     this.running.delete(id);
     this.runnerKeys.delete(id);
     this.runnerBase.delete(id);
+    this.runnerDetail.delete(id);
     if (job.status === 'RUNNING') {
       job.status = input?.ok ? 'DONE' : 'FAILED';
       if (!input?.ok) job.error = str(input?.error).slice(0, 500) || 'Máy chạy báo lỗi.';
-      job.phase = str(input?.summary).slice(0, 300) || (input?.ok ? `Xong — đã lưu ${job.done} hóa đơn có XML vào phiên công ty.` : `Lỗi — phần đã lấy (${job.done} hóa đơn có XML) vẫn đã lưu vào phiên.`);
+      job.phase = str(input?.summary).slice(0, 300) || (input?.ok ? `Xong — đã lưu ${job.done} hóa đơn vào phiên công ty.` : `Lỗi — phần đã lấy (${job.done} hóa đơn) vẫn đã lưu vào phiên.`);
+      job.finishedAt = Date.now();
+      this.addLog(job, input?.ok
+        ? `[Máy chủ] Máy chạy báo XONG — lượt này lấy thêm ${job.done} hóa đơn.${input?.summary ? `\n${str(input.summary)}` : ''}`
+        : `[Máy chủ] Máy chạy báo LỖI — phần đã lấy (${job.done} hóa đơn) vẫn đã lưu vào phiên.\n${job.error}`);
     }
+    // Lượt đã lưu hóa đơn vào phiên → phiên chụp một bản (kể cả lượt lỗi / bị dừng: phần đã lấy vẫn nằm trong phiên).
+    const detail = (input?.ok ? str(input?.summary) : str(input?.error)).split('\n')[0] || (input?.ok ? 'Xong' : 'Máy chạy báo lỗi');
+    this.versionRunnerJob(job, !!input?.ok, detail.slice(0, 300));
     this.pump();
     return { ok: true };
   }
@@ -1809,15 +2030,18 @@ export class TaxPortalService {
         job.status = 'FAILED';
         job.error = verdict;
         job.phase = verdict.slice(0, 300);
+        job.finishedAt = now;
+        this.addLog(job, `[Máy chủ] Cắt lượt: ${verdict}`);
+        this.versionRunnerJob(job, false, verdict.split('\n')[0].slice(0, 300)); // phần đã lấy vẫn trong phiên → chụp bản
         this.running.delete(id);
-        this.runnerKeys.delete(id); this.runnerBase.delete(id);
+        this.runnerKeys.delete(id); this.runnerBase.delete(id); this.runnerDetail.delete(id);
         released = true;
       }
       if (active ? (job.lastSeen || job.createdAt) < now - ACTIVE_TTL_MS : job.createdAt < now - JOB_TTL_MS) {
         this.jobs.delete(id);
         this.dequeue(id); // lỡ còn trong hàng chờ thì bỏ ra
         this.running.delete(id);
-        this.runnerKeys.delete(id); this.runnerBase.delete(id);
+        this.runnerKeys.delete(id); this.runnerBase.delete(id); this.runnerDetail.delete(id);
       }
     }
     // Vừa nhả chỗ chạy của lượt máy chạy bị cắt → gọi người kế trong hàng (pump không gọi lại cleanup, không lặp).

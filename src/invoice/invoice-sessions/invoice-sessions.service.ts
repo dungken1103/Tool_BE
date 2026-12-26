@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { AuditService } from '../../core/audit/audit.service';
 import { AuthService } from '../../core/auth/auth.service';
 import type { UserView } from '../../core/auth/auth.types';
@@ -6,6 +6,7 @@ import { DatabaseService } from '../../core/database/database.service';
 import { PortalInvoice, PortalJob, TaxPortalService, invoiceKey } from '../taxportal/taxportal.service';
 import { SessionInvoice, clampKeepDays, cleanupDue, countByMonth, sessionKey, vietnamDate } from './invoice-session.logic';
 import * as sql from './invoice-sessions.sql';
+import { diffVersions, versionStats } from './invoice-versions.logic';
 
 const KEEP_DAYS = 'invoiceSessionKeepDays';
 const CLEANUP_DATE = 'invoiceCleanupDate';
@@ -23,8 +24,10 @@ export interface SessionInfo {
   otherYears: number;
   xmlCount: number;
   updatedAt: string;
-  /** Ngày tự xóa nếu không sửa gì thêm. */
+  /** Ngày tự xóa nếu không sửa gì thêm (starred > 0 thì không tự xóa). */
   expiresAt: string;
+  /** Số bản gắn sao: có bản gắn sao thì phiên không tự xóa. */
+  starred: number;
 }
 
 type Stored = Awaited<ReturnType<typeof sql.loadSession<SessionInvoice>>>;
@@ -70,7 +73,15 @@ export class InvoiceSessionsService implements OnModuleInit, OnModuleDestroy {
     // Lượt máy chủ tự lấy hóa đơn xong → tự lưu vào phiên công ty (không cần trình duyệt nhân viên mở).
     this.portal.setCompletionHandler((job) => this.saveJobToSession(job));
     // Máy chạy nhận lượt mới → biết sẵn hóa đơn nào phiên công ty đã có XML để bỏ qua (không chạy lại từ đầu).
-    this.portal.setSessionKeysHandler((companyId, year) => sql.sessionXmlKeys(this.pool, companyId, year));
+    this.portal.setSessionKeysHandler((companyId, year, detail) => sql.sessionXmlKeys(this.pool, companyId, year, detail));
+    // Lượt máy chạy xong (đã lưu hóa đơn) → phiên chụp một bản.
+    this.portal.setRunFinishedHandler(async (job, outcome) => {
+      try {
+        await this.snapshot(job.companyId!, job.year!, { createdBy: job.submittedBy || '', source: 'runner', summary: outcome.summary, ok: outcome.ok, fetchMode: outcome.fetchMode, skipFetched: outcome.skipFetched, log: outcome.log });
+      } catch (error) {
+        this.logger.error(`Không chụp được bản phiên hóa đơn sau lượt máy chạy: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
     void this.maybeCleanup();
     this.timer = setInterval(() => void this.maybeCleanup(), CHECK_EVERY_MS);
   }
@@ -157,6 +168,101 @@ export class InvoiceSessionsService implements OnModuleInit, OnModuleDestroy {
     return { ok: true };
   }
 
+  // ---------- Bản của phiên: mỗi lần lấy xong chụp lại cả bảng (so sánh, ghi chú, gắn sao, dùng lại, xóa lẻ) ----------
+
+  /** Chụp bảng hiện tại của phiên (công ty, năm) thành một bản; số liệu "khác bao nhiêu" so với bản liền trước. */
+  async snapshot(companyId: string, year: number, meta: sql.VersionMetaInput) {
+    return this.transaction(async (client) => {
+      const { rows } = await client.query<{ id: string }>(`SELECT id FROM invoice_sessions WHERE company_id = $1 AND year = $2`, [companyId, year]);
+      if (!rows[0]) return null;
+      const previous = await sql.latestVersion(client, rows[0].id);
+      return sql.createVersion(client, rows[0].id, meta, (invoices, xml) => versionStats(invoices, xml, previous) as unknown as Record<string, unknown>);
+    });
+  }
+
+  /** Trang Đồng bộ báo đã lấy xong một đợt (đã gửi hóa đơn vào phiên) → chụp bản. */
+  async recordRun(user: UserView, companyId: string, year: number, input: { summary?: string; ok?: boolean; fetchMode?: string; skipFetched?: boolean; log?: string }) {
+    await this.assertCompany(user, companyId);
+    const version = await this.snapshot(companyId, year, {
+      createdBy: user.name || user.email, source: 'sync', summary: String(input.summary || '').slice(0, 1000), ok: input.ok !== false,
+      fetchMode: input.fetchMode === 'detail' ? 'detail' : input.fetchMode === 'xml' ? 'xml' : '', skipFetched: typeof input.skipFetched === 'boolean' ? input.skipFetched : null,
+      log: typeof input.log === 'string' ? input.log : '',
+    });
+    if (!version) throw new NotFoundException('Không tìm thấy phiên hóa đơn.');
+    return version;
+  }
+
+  /** Phiên của một bản + kiểm quyền theo công ty của phiên. */
+  private async versionSession(user: UserView, versionId: string) {
+    const version = await sql.getVersion(this.pool, versionId);
+    if (!version) throw new NotFoundException('Không tìm thấy bản này (có thể đã bị xóa).');
+    const { rows } = await this.pool.query<{ company_id: string; year: number }>(`SELECT company_id, year FROM invoice_sessions WHERE id = $1`, [version.sessionId]);
+    if (!rows[0]) throw new NotFoundException('Không tìm thấy phiên hóa đơn.');
+    await this.assertCompany(user, rows[0].company_id);
+    return { version, companyId: rows[0].company_id, year: rows[0].year };
+  }
+
+  async listVersions(user: UserView, sessionId: string) {
+    const { rows } = await this.pool.query<{ company_id: string }>(`SELECT company_id FROM invoice_sessions WHERE id = $1`, [sessionId]);
+    if (!rows[0]) throw new NotFoundException('Không tìm thấy phiên hóa đơn.');
+    await this.assertCompany(user, rows[0].company_id);
+    return { versions: await sql.listVersions(this.pool, sessionId), keepDays: await this.keepDays() };
+  }
+
+  /** Nhật ký của lượt lấy đã lưu kèm bản. */
+  async versionLog(user: UserView, versionId: string) {
+    const { version } = await this.versionSession(user, versionId);
+    return { id: version.id, createdAt: version.createdAt, source: version.source, summary: version.summary, log: await sql.getVersionLog(this.pool, versionId) };
+  }
+
+  async updateVersion(user: UserView, versionId: string, patch: { note?: string; starred?: boolean }) {
+    await this.versionSession(user, versionId);
+    const updated = await sql.updateVersion(this.pool, versionId, {
+      note: typeof patch.note === 'string' ? patch.note : undefined,
+      starred: typeof patch.starred === 'boolean' ? patch.starred : undefined,
+    });
+    if (!updated) throw new NotFoundException('Không tìm thấy bản này (có thể đã bị xóa).');
+    return updated;
+  }
+
+  async deleteVersion(user: UserView, versionId: string) {
+    await this.versionSession(user, versionId);
+    await sql.deleteVersion(this.pool, versionId);
+    await sql.gcBlobs(this.pool).catch(() => 0); // XML không còn bản nào dùng
+    return { ok: true };
+  }
+
+  /** "Dùng bản này": bảng phiên + XML trở về đúng bản đó; ghi thêm một bản "dùng lại" để còn quay lại được. */
+  async restoreVersion(user: UserView, versionId: string) {
+    const { version, companyId, year } = await this.versionSession(user, versionId);
+    const at = new Date(version.createdAt).toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', dateStyle: 'short', timeStyle: 'short' });
+    await this.transaction(async (client) => {
+      await sql.restoreVersion(client, versionId);
+      const previous = await sql.latestVersion(client, version.sessionId);
+      await sql.createVersion(client, version.sessionId, {
+        createdBy: user.name || user.email, source: 'restore', ok: true, fetchMode: version.fetchMode, skipFetched: version.skipFetched,
+        summary: `Dùng lại bản lúc ${at}${version.note ? ` (ghi chú: ${version.note.slice(0, 200)})` : ''}`,
+      }, (invoices, xml) => versionStats(invoices, xml, previous) as unknown as Record<string, unknown>);
+    });
+    return this.present(user, await sql.loadSession<SessionInvoice>(this.pool, companyId, year));
+  }
+
+  /** So hai bản cùng phiên: bản tạo trước là "cũ", bản tạo sau là "mới" (bấm theo thứ tự nào cũng vậy). */
+  async compareVersions(user: UserView, firstId: string, secondId: string) {
+    const first = await this.versionSession(user, firstId);
+    const second = await this.versionSession(user, secondId);
+    if (first.version.sessionId !== second.version.sessionId) throw new BadRequestException('Chỉ so được hai bản của cùng một phiên (cùng công ty, cùng năm).');
+    const [a, b] = await Promise.all([sql.getVersion(this.pool, firstId, true), sql.getVersion(this.pool, secondId, true)]);
+    if (!a || !b) throw new NotFoundException('Không tìm thấy bản này (có thể đã bị xóa).');
+    const [older, newer] = a.createdAt <= b.createdAt ? [a, b] : [b, a];
+    const strip = ({ invoices: _i, xml: _x, ...meta }: typeof a) => meta;
+    const diff = diffVersions(older.invoices, older.xml, newer.invoices, newer.xml, {
+      before: { label: older.createdAt, fetchMode: older.fetchMode, skipFetched: older.skipFetched },
+      after: { label: newer.createdAt, fetchMode: newer.fetchMode, skipFetched: newer.skipFetched },
+    });
+    return { before: strip(older), after: strip(newer), ...diff };
+  }
+
   /** Đến giờ (11–12 giờ trưa VN, hoặc bật máy muộn mà hôm nay chưa dọn) → xóa phiên không sửa quá N ngày. */
   async maybeCleanup(now = new Date()) {
     if (this.cleaning) return 0;
@@ -164,11 +270,14 @@ export class InvoiceSessionsService implements OnModuleInit, OnModuleDestroy {
     try {
       if (!cleanupDue(now, await sql.getSetting(this.pool, CLEANUP_DATE))) return 0;
       const days = await this.keepDays();
+      // Phiên có bản gắn sao không tự xóa; bản không gắn sao quá N ngày tự xóa (luôn giữ bản mới nhất của mỗi phiên).
       const removed = await sql.deleteExpired(this.pool, days);
+      const prunedVersions = await sql.pruneVersions(this.pool, days);
+      await sql.gcBlobs(this.pool);
       await sql.setSetting(this.pool, CLEANUP_DATE, vietnamDate(now));
-      if (removed) {
-        await this.audit.record({ action: 'invoice_session.cleanup', summary: `Tự xóa ${removed} phiên hóa đơn không sửa quá ${days} ngày` });
-        this.logger.log(`Tự xóa ${removed} phiên hóa đơn quá ${days} ngày.`);
+      if (removed || prunedVersions) {
+        await this.audit.record({ action: 'invoice_session.cleanup', summary: `Tự xóa ${removed} phiên hóa đơn và ${prunedVersions} bản không gắn sao quá ${days} ngày` });
+        this.logger.log(`Tự xóa ${removed} phiên hóa đơn, ${prunedVersions} bản quá ${days} ngày.`);
       }
       return removed;
     } catch (error) {
@@ -200,6 +309,7 @@ export class InvoiceSessionsService implements OnModuleInit, OnModuleDestroy {
       xmlCount: xml.size,
       updatedAt: stored.updatedAt.toISOString(),
       expiresAt: new Date(stored.updatedAt.getTime() + days * 86_400_000).toISOString(),
+      starred: await sql.starredCount(this.pool, stored.id),
     };
     const previous = this.jobOfSession.get(stored.id);
     if (previous) this.portal.dropJob(user.id, previous);

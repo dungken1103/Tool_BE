@@ -16,8 +16,13 @@ export class AuditController {
     @Query('entityType') entityType?: string,
     @Query('entityId') entityId?: string,
     @Query('search') search?: string,
+    @Query('offset') offset?: string,
+    @Query('failed') failed?: string,
   ) {
-    return this.audit.list({ limit: Number(limit) || 200, userId: Number(userId) || undefined, action, entityType, entityId, search: search?.trim() || undefined });
+    const filter = { limit: Number(limit) || 200, userId: Number(userId) || undefined, action, entityType, entityId, search: search?.trim() || undefined, failedOnly: failed === '1' };
+    // Có offset = xem theo trang: trả { rows, total } để web hiện "trang x / y".
+    if (offset !== undefined) return this.audit.page(filter, Number(offset) || 0);
+    return this.audit.list(filter);
   }
 
   /** Lần sửa cuối của một đối tượng (mọi người dùng đã duyệt xem được): vd công ty đang làm. */

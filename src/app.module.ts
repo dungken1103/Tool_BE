@@ -16,6 +16,7 @@ import { InvoiceSessionsModule } from './invoice/invoice-sessions/invoice-sessio
 import { LaborModule } from './labor/labor.module';
 import { SessionsModule } from './statement/sessions/sessions.module';
 import { StatementModule } from './statement/statement/statement.module';
+import { StockIssueModule } from './stock-issue/stock-issue.module';
 import { TaxPortalModule } from './invoice/taxportal/taxportal.module';
 
 @Module({
@@ -37,6 +38,7 @@ import { TaxPortalModule } from './invoice/taxportal/taxportal.module';
     SystemUpdateModule,
     CompareModule,
     LaborModule,
+    StockIssueModule,
     InvoiceSessionsModule,
   ],
 })

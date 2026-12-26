@@ -3,7 +3,7 @@ import { Response } from 'express';
 import JSZip from 'jszip';
 import { ExportService } from './export.service';
 import { ExportBundle, ObjectRow, SheetColumn, StatementReport, VoucherRow } from './export.types';
-import { NewItem, NewSupplier, itemsWorkbook, suppliersWorkbook } from './catalog-template';
+import { NewCustomer, NewItem, NewSupplier, customersWorkbook, itemsWorkbook, suppliersWorkbook } from './catalog-template';
 import { salesFileName } from './sales-template';
 import { VoucherKind, formatOf, voucherFileName } from './voucher-templates';
 
@@ -84,13 +84,15 @@ export class ExportController {
 
   /** Nhà cung cấp / vật tư hàng hóa mới theo mẫu danh mục của phần mềm (ASP, AMIS, SME): 1 file mỗi loại, gói trong .zip. */
   @Post('catalog-templates')
-  async catalogTemplates(@Body() body: { format?: string; suppliers?: NewSupplier[]; items?: NewItem[] }, @Res() response: Response) {
+  async catalogTemplates(@Body() body: { format?: string; suppliers?: NewSupplier[]; customers?: NewCustomer[]; items?: NewItem[] }, @Res() response: Response) {
     const format = formatOf(body?.format);
     const suppliers = Array.isArray(body?.suppliers) ? body.suppliers : [];
+    const customers = Array.isArray(body?.customers) ? body.customers : [];
     const items = Array.isArray(body?.items) ? body.items : [];
-    if (!suppliers.length && !items.length) throw new BadRequestException('Không có nhà cung cấp hoặc hàng hóa mới để xuất.');
+    if (!suppliers.length && !customers.length && !items.length) throw new BadRequestException('Không có đối tượng hoặc hàng hóa mới để xuất.');
     const zip = new JSZip();
     if (suppliers.length) zip.file(`Danh_muc_nha_cung_cap_moi_${format}.xlsx`, await suppliersWorkbook(format, suppliers));
+    if (customers.length) zip.file(`Danh_muc_khach_hang_moi_${format}.xlsx`, await customersWorkbook(format, customers));
     if (items.length) zip.file(`Danh_muc_vat_tu_hang_hoa_moi_${format}.xlsx`, await itemsWorkbook(format, items));
     sendXlsx(response, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }), `Danh_muc_moi_${format}.zip`, 'application/zip');
   }
