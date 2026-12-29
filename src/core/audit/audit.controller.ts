@@ -1,10 +1,15 @@
-import { Controller, Get, Query } from '@nestjs/common';
-import { AdminOnly } from '../auth/auth.guard';
+import { Controller, ForbiddenException, Get, Query } from '@nestjs/common';
+import { AdminOnly, CurrentUser } from '../auth/auth.guard';
+import { AuthService } from '../auth/auth.service';
+import type { UserView } from '../auth/auth.types';
 import { AuditService } from './audit.service';
 
 @Controller('audit')
 export class AuditController {
-  constructor(private readonly audit: AuditService) {}
+  constructor(
+    private readonly audit: AuditService,
+    private readonly auth: AuthService,
+  ) {}
 
   /** Nhật ký thao tác (chỉ admin): lọc theo người dùng, loại hành động, đối tượng, từ khóa. */
   @AdminOnly()
@@ -25,9 +30,11 @@ export class AuditController {
     return this.audit.list(filter);
   }
 
-  /** Lần sửa cuối của một đối tượng (mọi người dùng đã duyệt xem được): vd công ty đang làm. */
+  /** Lần sửa cuối của một đối tượng: vd công ty đang làm. Nhân viên chỉ xem được của công ty mình được phân. */
   @Get('last')
-  last(@Query('entityType') entityType: string, @Query('entityId') entityId: string) {
+  async last(@CurrentUser() user: UserView, @Query('entityType') entityType: string, @Query('entityId') entityId: string) {
+    const allowed = await this.auth.companyIdsFor(user);
+    if (allowed && (entityType !== 'company' || !allowed.has(entityId))) throw new ForbiddenException('Bạn chưa được phân quyền với công ty này.');
     return entityType && entityId ? this.audit.last(entityType, entityId) : null;
   }
 }

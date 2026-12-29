@@ -4,6 +4,7 @@ import { AuditModule } from './core/audit/audit.module';
 import { AuthModule } from './core/auth/auth.module';
 import { CompanyModule } from './company/company.module';
 import { CompareModule } from './compare/compare.module';
+import { DebtModule } from './debt/debt.module';
 import { DatabaseModule } from './core/database/database.service';
 import { ExportModule } from './export/export.module';
 import { ExtensionsModule } from './core/extensions/extensions.module';
@@ -37,6 +38,7 @@ import { TaxPortalModule } from './invoice/taxportal/taxportal.module';
     ExtensionsModule,
     SystemUpdateModule,
     CompareModule,
+    DebtModule,
     LaborModule,
     StockIssueModule,
     InvoiceSessionsModule,

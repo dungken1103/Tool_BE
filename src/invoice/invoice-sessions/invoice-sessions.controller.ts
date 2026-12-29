@@ -22,7 +22,7 @@ class AppendDto extends OpenDto {
   jobId!: string;
 }
 
-class RecordRunDto extends OpenDto {
+export class RecordRunDto extends OpenDto {
   @IsOptional()
   @IsString()
   @MaxLength(1000)
@@ -33,7 +33,7 @@ class RecordRunDto extends OpenDto {
   ok?: boolean;
 
   @IsOptional()
-  @IsIn(['xml', 'detail'])
+  @IsIn(['xml', 'detail', 'list'])
   fetchMode?: string;
 
   @IsOptional()

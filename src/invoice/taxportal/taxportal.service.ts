@@ -7,7 +7,7 @@ import { XMLParser } from 'fast-xml-parser';
 import { randomUUID } from 'crypto';
 import { loadUploadedWorkbook } from '../../core/common/excel-file';
 import { solveCaptchaSvg } from './captcha-solver';
-import { SessionInvoice, mergeWithChanges } from '../invoice-sessions/invoice-session.logic';
+import { SessionInvoice, laterInvoices, mergeWithChanges } from '../invoice-sessions/invoice-session.logic';
 import { isRunnerProgress, runnerVerdict } from './runner-watch';
 
 /**
@@ -38,13 +38,13 @@ const RUNNER_ONLINE_MS = 3 * 60_000;
  * Cổng lỗi trả mãi cùng "state" thì không lặp vô hạn.
  */
 const MAX_LIST_PAGES = 400;
-/** Lượt đang chờ / đang chạy được giữ tối đa 24 giờ (chạy qua đêm); lượt đã xong giữ JOB_TTL_MS. */
+/** Lượt đang chờ / đang chạy được giữ tối đa 24 giờ (chạy qua đêm); lượt đã xong giữ JOB_TTL_MS kể từ lúc xong / lần dùng cuối. */
 const ACTIVE_TTL_MS = 24 * 60 * 60_000;
 /** Sắp đổi bản: ngừng nhận lượt mới tối đa chừng này (sao lưu + tắt web); đổi xong web khởi động lại là hết. */
 const UPDATE_HOLD_MS = 20 * 60_000;
 
 /** Việc giao cho máy chạy: thông số + MẬT KHẨU (chỉ trong RAM, giao xong là xóa). */
-interface RunnerTask { password: string; kinds: InvoiceKind[]; from: string; to: string; check: string }
+interface RunnerTask { password: string; kinds: InvoiceKind[]; from: string; to: string; check: string; fetchMode?: FetchMode; fresh?: boolean }
 
 export type InvoiceKind = 'purchase' | 'sold';
 
@@ -237,7 +237,9 @@ export interface PortalJob {
   imported?: number;
   /** Máy chạy: khoảng ngày, cách lấy, có bỏ qua hóa đơn đã lấy — ghi vào bản của phiên khi xong lượt. */
   rangeText?: string;
-  fetchMode?: 'xml' | 'detail';
+  fetchMode?: FetchMode;
+  /** Khoảng ngày / hóa đơn lượt này chưa lấy được (máy chạy báo lúc xong) — trang Đồng bộ hiện ở bảng "Chưa lấy được". */
+  missing?: RunMissing;
   skipFetched?: boolean;
   /** Đã chụp bản cho lượt này (chỉ chụp 1 lần dù vừa báo xong vừa bị cắt). */
   versioned?: boolean;
@@ -250,6 +252,31 @@ export interface PortalJob {
   logBase?: number;
   /** Lúc lượt kết thúc (xong / lỗi / bị dừng / bị cắt). */
   finishedAt?: number;
+  /** Lần cuối người dùng mở / xuất từ lượt này: lượt đang dùng thì không bị dọn. */
+  usedAt?: number;
+}
+
+/** Cách lấy: tải file XML / chỉ xem chi tiết / chỉ danh sách tổng hợp. */
+export type FetchMode = 'xml' | 'detail' | 'list';
+export const FETCH_MODE_TEXT: Record<FetchMode, string> = { xml: 'tải XML', detail: 'chỉ xem chi tiết', list: 'chỉ tải tổng hợp' };
+const fetchModeOf = (value: unknown): FetchMode | undefined => (value === 'xml' || value === 'detail' || value === 'list' ? value : undefined);
+
+export interface RunMissing {
+  ranges: { kind: InvoiceKind; check?: string; from: string; to: string; reason: string }[];
+  invoices: { kind: InvoiceKind; label: string }[];
+}
+/** Phần "chưa lấy được" máy chạy gửi lên: chỉ giữ đúng trường cần, có trần số dòng. */
+function cleanMissing(value: unknown): RunMissing | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const list = (items: unknown) => (Array.isArray(items) ? items : []).filter((item): item is Record<string, unknown> => !!item && typeof item === 'object');
+  const kind = (item: Record<string, unknown>): InvoiceKind => (item.kind === 'sold' ? 'sold' : 'purchase');
+  const input = value as Record<string, unknown>;
+  return {
+    ranges: list(input.ranges).slice(0, 200).map((item) => ({
+      kind: kind(item), check: str(item.check).slice(0, 5) || undefined, from: str(item.from).slice(0, 10), to: str(item.to).slice(0, 10), reason: str(item.reason).slice(0, 300),
+    })),
+    invoices: list(input.invoices).slice(0, 5000).map((item) => ({ kind: kind(item), label: str(item.label).slice(0, 300) })),
+  };
 }
 
 /** Nhật ký một lượt máy chạy giữ tối đa chừng này dòng (bỏ dòng cũ nhất). */
@@ -417,13 +444,42 @@ export class TaxPortalService {
   private versionRunnerJob(job: PortalJob, ok: boolean, detail: string) {
     if (job.versioned || !job.imported || !this.onRunFinished || !job.companyId || job.year == null) return;
     job.versioned = true;
-    const mode = job.fetchMode === 'detail' ? 'chỉ xem chi tiết' : 'tải XML';
+    const mode = FETCH_MODE_TEXT[job.fetchMode || 'xml'];
     const result = /^(Xong|Lỗi)\b/.test(detail) ? detail : `${ok ? 'Xong' : 'Lỗi'}: ${detail}`; // câu của máy chạy đã có "Xong: …"
     const summary = [job.rangeText, mode, job.skipFetched === false ? 'lấy lại hết' : '', result].filter(Boolean).join(' · ');
     void this.onRunFinished(job, { ok, summary, fetchMode: job.fetchMode, skipFetched: job.skipFetched, log: this.runnerLogText(job) }).catch(() => undefined);
   }
 
   constructor(private readonly database: DatabaseService) {}
+
+  // ---------- thông báo lượt xong cho tài khoản đẩy ----------
+
+  /** Lượt máy chạy vừa kết thúc → để lại thông báo cho ĐÚNG tài khoản đẩy (lưu CSDL: tắt máy, đổi bản vẫn còn). */
+  private notifyOwner(job: PortalJob, ok: boolean, message: string) {
+    if (!job.runner) return;
+    const payload = {
+      ok, companyName: job.companyName || '', year: job.year ?? null, range: job.rangeText || '', message: message.slice(0, 1000),
+      missingRanges: job.missing?.ranges.length || 0, missingInvoices: job.missing?.invoices.length || 0,
+    };
+    void (async () => {
+      await this.database.pool.query(
+        'INSERT INTO invoice_run_notices (id, user_id, payload) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING', [job.id, job.ownerId, JSON.stringify(payload)]);
+      await this.database.pool.query(`DELETE FROM invoice_run_notices WHERE created_at < now() - interval '7 days'`);
+    })().catch(() => undefined); // không lưu được thông báo thì lượt vẫn xong bình thường
+  }
+
+  /** Thông báo chưa xem của một tài khoản, cũ trước. */
+  async notices(userId: number) {
+    const { rows } = await this.database.pool.query<{ id: string; payload: Record<string, unknown> }>(
+      'SELECT id, payload FROM invoice_run_notices WHERE user_id = $1 ORDER BY created_at LIMIT 20', [userId]);
+    return rows.map((row) => ({ ...row.payload, id: row.id }));
+  }
+
+  /** Đã bấm OK / X: chỉ xóa được thông báo của chính mình. */
+  async noticeSeen(userId: number, id: string) {
+    await this.database.pool.query('DELETE FROM invoice_run_notices WHERE id = $1 AND user_id = $2', [id, userId]);
+    return { ok: true };
+  }
 
   // ---------- chế độ lấy hóa đơn ----------
   // Hai chế độ, admin chuyển: 'client' = mở trình duyệt trên máy nhân viên (tiện ích); 'server' = máy chủ tự chạy.
@@ -569,7 +625,7 @@ export class TaxPortalService {
    */
   async pushSync(
     user: { id: number; name?: string },
-    input: { username?: string; password?: string; companyName?: string; companyId?: string; year?: number; kinds?: InvoiceKind[]; from?: string; to?: string; details?: boolean; xml?: boolean; check?: string },
+    input: { username?: string; password?: string; companyName?: string; companyId?: string; year?: number; kinds?: InvoiceKind[]; from?: string; to?: string; details?: boolean; xml?: boolean; check?: string; fetchMode?: string; fresh?: boolean },
   ) {
     if ((await this.getSyncMode()) !== 'server') {
       throw new ForbiddenException('Chế độ "máy chủ tự lấy" đang tắt. Dùng tiện ích trên máy, hoặc nhờ quản trị bật chế độ máy chủ.');
@@ -598,7 +654,8 @@ export class TaxPortalService {
     };
     job.phase = this.runnerOnline() ? 'Đang xếp hàng chờ máy chạy…' : 'Đang chờ — máy chạy trên máy chủ chưa bật (nhờ quản trị hoặc quản lý mở trang "Máy chạy hóa đơn").';
     this.jobs.set(job.id, job);
-    this.runnerTasks.set(job.id, { password, kinds, from: str(input.from), to: str(input.to), check: str(input.check) || 'all' });
+    this.runnerTasks.set(job.id, { password, kinds, from: str(input.from), to: str(input.to), check: str(input.check) || 'all',
+      fetchMode: fetchModeOf(input.fetchMode), fresh: typeof input.fresh === 'boolean' ? input.fresh : undefined });
     this.waiting.push(job.id);
     this.addLog(job, `[Máy chủ] ${job.submittedBy || 'Nhân viên'} đẩy lượt: ${job.companyName || `MST ${username}`} · ${kinds.map((kind) => (kind === 'purchase' ? 'mua vào' : 'bán ra')).join(' + ')} · ${str(input.from)} → ${str(input.to)}. ${job.phase}`);
     return this.view(job);
@@ -740,6 +797,7 @@ export class TaxPortalService {
     job.error = reason;
     job.phase = reason;
     job.finishedAt = Date.now();
+    this.notifyOwner(job, false, reason);
     if (job.runner) this.addLog(job, `[Máy chủ] ${reason}${wasRunning ? ' Máy chạy tự dừng ở nhịp báo kế tiếp (≤ 30 giây).' : ''}`);
     if (job.runner) {
       this.running.delete(id);
@@ -814,9 +872,10 @@ export class TaxPortalService {
 
   /**
    * Máy chạy hỏi việc: giao lượt chờ lâu nhất (kèm mật khẩu — xóa khỏi máy chủ ngay sau khi giao).
+   * Cách lấy + tải mới / gộp phiên cũ do người đẩy chọn cho từng lượt (web cũ không gửi thì theo cài đặt chung + tham số detail).
    * detail = máy chạy lấy bằng "chỉ xem chi tiết": hóa đơn đã xem được chi tiết cũng tính là đã lấy (bỏ qua như hóa đơn có XML).
    */
-  async runnerClaim(detail = false) {
+  async runnerClaim(detailDefault = false) {
     this.runnerSeenAt = Date.now();
     this.cleanup();
     for (const id of this.waiting) {
@@ -832,18 +891,20 @@ export class TaxPortalService {
       job.phase = 'Máy chạy đã nhận, đang mở cổng thuế…';
       // Bắt đầu từ các hóa đơn phiên công ty ĐÃ lấy (có XML; chế độ chi tiết: cả đã xem chi tiết) → máy chạy bỏ qua, chỉ lấy phần thiếu.
       const keys = { purchase: new Set<string>(), sold: new Set<string>() };
+      const mode: FetchMode = task.fetchMode || (detailDefault ? 'detail' : 'xml');
+      const detail = mode === 'detail';
       if (detail) this.runnerDetail.add(id);
-      const skipFetched = await this.getSkipFetched();
+      const skipFetched = task.fresh === undefined ? await this.getSkipFetched() : !task.fresh;
       // Ghi vào bản của phiên khi xong lượt: khoảng ngày, loại, cách lấy, có bỏ qua hóa đơn đã lấy không.
       const day = (iso: string) => iso.split('-').reverse().join('/');
       const kinds = task.kinds.map((kind) => (kind === 'purchase' ? 'mua vào' : 'bán ra')).join(' + ');
       job.rangeText = `${kinds} ${day(task.from)} – ${day(task.to)}`;
-      job.fetchMode = detail ? 'detail' : 'xml';
+      job.fetchMode = mode;
       job.skipFetched = skipFetched;
       job.imported = 0;
       // Admin tắt "bỏ qua hóa đơn đã lấy" → danh sách bỏ qua để trống: lấy lại hết rồi gộp + so với bản cũ trong phiên
       // (không xóa gì). Lần chạy lại trong lượt vẫn bỏ qua phần lượt này vừa lấy.
-      if (this.sessionKeys && job.companyId && job.year != null && skipFetched) {
+      if (this.sessionKeys && job.companyId && job.year != null && skipFetched && mode !== 'list') {
         try {
           const have = await this.sessionKeys(job.companyId, job.year, detail);
           for (const key of have.purchase) keys.purchase.add(key);
@@ -853,9 +914,9 @@ export class TaxPortalService {
       this.runnerKeys.set(id, keys);
       this.runnerBase.set(id, keys.purchase.size + keys.sold.size);
       job.done = 0;
-      this.addLog(job, `[Máy chủ] Máy chạy đã nhận lượt: ${job.companyName || `MST ${job.username || '?'}`} · ${job.rangeText} · ${detail ? 'chỉ xem chi tiết' : 'tải XML'}`
-        + ` · ${skipFetched ? `bỏ qua ${keys.purchase.size + keys.sold.size} hóa đơn phiên đã lấy` : 'lấy lại hết (không bỏ qua hóa đơn đã lấy)'}.`);
-      return { job: { id, username: job.username || '', companyName: job.companyName || '', ...task }, skip: this.runnerSkip(id) };
+      this.addLog(job, `[Máy chủ] Máy chạy đã nhận lượt: ${job.companyName || `MST ${job.username || '?'}`} · ${job.rangeText} · ${FETCH_MODE_TEXT[mode]}`
+        + ` · ${mode === 'list' ? (skipFetched ? 'gộp vào phiên cũ' : 'tải mới') : skipFetched ? `bỏ qua ${keys.purchase.size + keys.sold.size} hóa đơn phiên đã lấy` : 'lấy lại hết (không bỏ qua hóa đơn đã lấy)'}.`);
+      return { job: { id, username: job.username || '', companyName: job.companyName || '', ...task, fetchMode: mode }, skip: this.runnerSkip(id) };
     }
     return { job: null };
   }
@@ -897,7 +958,7 @@ export class TaxPortalService {
     const detail = this.runnerDetail.has(id);
     for (const invoice of temp.invoices) {
       // Đã lấy = có XML; lượt "chỉ xem chi tiết" thì cả hóa đơn đã xem được chi tiết (kể cả hóa đơn không có dòng hàng).
-      const got = temp.xml.has(invoiceKey(invoice)) || (detail && (invoice.lines.length > 0 || !!invoice.detailFetched));
+      const got = job.fetchMode === 'list' || temp.xml.has(invoiceKey(invoice)) || (detail && (invoice.lines.length > 0 || !!invoice.detailFetched));
       if (!got || !keys) continue;
       keys[invoice.kind].add(`${invoice.sellerTaxCode}|${invoice.khhdon}|${invoice.shdon}`);
     }
@@ -915,8 +976,9 @@ export class TaxPortalService {
   }
 
   /** Máy chạy xong một lượt (được / lỗi). */
-  runnerFinish(id: string, input: { ok?: boolean; error?: string; summary?: string; lines?: unknown }) {
+  runnerFinish(id: string, input: { ok?: boolean; error?: string; summary?: string; lines?: unknown; missing?: unknown }) {
     const job = this.runnerJob(id);
+    job.missing = cleanMissing(input?.missing);
     // Các dòng nhật ký cuối chưa kịp gửi theo nhịp báo.
     if (Array.isArray(input?.lines)) {
       for (const line of input.lines.slice(-3000)) this.addLogItem(job, line);
@@ -930,6 +992,7 @@ export class TaxPortalService {
       if (!input?.ok) job.error = str(input?.error).slice(0, 500) || 'Máy chạy báo lỗi.';
       job.phase = str(input?.summary).slice(0, 300) || (input?.ok ? `Xong — đã lưu ${job.done} hóa đơn vào phiên công ty.` : `Lỗi — phần đã lấy (${job.done} hóa đơn) vẫn đã lưu vào phiên.`);
       job.finishedAt = Date.now();
+      this.notifyOwner(job, !!input?.ok, input?.ok ? str(input?.summary) || job.phase : `${job.error}${job.done ? `\nPhần đã lấy (${job.done} hóa đơn) vẫn đã lưu vào phiên công ty.` : ''}`);
       this.addLog(job, input?.ok
         ? `[Máy chủ] Máy chạy báo XONG — lượt này lấy thêm ${job.done} hóa đơn.${input?.summary ? `\n${str(input.summary)}` : ''}`
         : `[Máy chủ] Máy chạy báo LỖI — phần đã lấy (${job.done} hóa đơn) vẫn đã lưu vào phiên.\n${job.error}`);
@@ -953,6 +1016,7 @@ export class TaxPortalService {
         job.error = error instanceof Error ? error.message : 'Lỗi không xác định khi lấy hóa đơn.';
       })
       .finally(() => {
+        job.finishedAt = job.finishedAt || Date.now();
         this.running.delete(job.id);
         this.pump();
       });
@@ -1195,8 +1259,14 @@ export class TaxPortalService {
         row.buyerName ||= x.buyerName;
         row.buyerTaxCode ||= x.buyerTaxCode;
         row.lines = x.lines;
-        row.extra = { ...x.extra, buyerAddress: row.extra?.buyerAddress || x.extra?.buyerAddress };
+        // XML không ghi hóa đơn gốc thì giữ thông tin đó của danh sách cổng.
+        const original = x.extra?.relatedShdon ? {} : Object.fromEntries(Object.entries(row.extra || {}).filter(([name]) => name.startsWith('related') || name === 'relationType'));
+        row.extra = { ...x.extra, ...original, buyerAddress: row.extra?.buyerAddress || x.extra?.buyerAddress };
         xmlByKey.delete(kindKey(row));
+      } else if (base?.xml.has(invoiceKey(row))) {
+        // Lần lấy đang có đã giữ XML của hóa đơn này: dòng không kèm XML chỉ cập nhật trạng thái / tiền, không đè mất XML.
+        listOnly.push(row);
+        continue;
       } else {
         // Đã lấy được dòng hàng ở màn "xem hóa đơn" thì ghi rõ nguồn, không coi là thiếu.
         // Kể cả hóa đơn không có dòng hàng (vd phí ngân hàng): chi tiết đã lấy là đủ như màn "Xem hóa đơn" của cổng.
@@ -1552,6 +1622,7 @@ export class TaxPortalService {
       return rate && l.amount !== null ? Math.round((l.amount * Number(rate[1].replace(',', '.'))) / 100) : null;
     };
     const asNumber = (value: string) => (/^\d+$/.test(value) ? Number(value) : value || null);
+    const replacedBy = laterInvoices(invoices);
     type Col = { header: string; width: number; text?: boolean; numFmt?: string; first?: boolean; value: (i: PortalInvoice, l?: PortalLine) => unknown };
     const cols: Col[] = [
       { header: 'Ký hiệu mẫu số', width: 16, value: (i) => asNumber(i.khmshdon) },
@@ -1596,7 +1667,7 @@ export class TaxPortalService {
       { header: 'Tổng tiền phí', width: 16, first: true, value: (i) => i.feeTotal ?? i.extra?.feeTotal },
       { header: 'Tổng tiền thanh toán', width: 16, first: true, value: (i) => i.totalAmount },
       { header: 'Trạng thái hóa đơn', width: 20, value: (i) => i.statusText || STATUS_LABELS[i.status ?? -1] || '' },
-      { header: 'Hóa đơn liên quan', width: 16, value: (i) => i.extra?.relatedRef },
+      { header: 'Hóa đơn liên quan', width: 16, value: (i) => [i.extra?.relatedRef, ...(replacedBy.get(i) || [])].filter(Boolean).join('; ') },
       { header: 'Thông tin liên quan', width: 60, value: (i) => i.extra?.relatedNote },
       { header: 'Kết quả kiểm tra hóa đơn', width: 25, value: (i) => i.checkText || PROCESS_LABELS[i.processResult ?? -1] || '' },
       { header: 'Link tra cứu', width: 45, first: true, value: (i) => (i.extra?.lookupUrl ? { text: i.extra.lookupUrl, hyperlink: i.extra.lookupUrl } : null) },
@@ -1750,6 +1821,8 @@ export class TaxPortalService {
   // ---------- chuyển dữ liệu của cổng ----------
 
   private fromList(kind: InvoiceKind, row: Record<string, unknown>): PortalInvoice {
+    // Ngoại tệ: danh sách cổng có tỷ giá → quy đổi được tiền thuế dù chưa tải chi tiết.
+    const extra = { ...(str(row.dvtte) && str(row.dvtte) !== 'VND' && num(row.tgia) ? { exchangeRate: num(row.tgia) } : {}), ...this.originalOf(row) };
     return {
       kind,
       khmshdon: str(row.khmshdon),
@@ -1771,6 +1844,7 @@ export class TaxPortalService {
       processResult: num(row.ttxly),
       dateWarnings: [],
       lines: [],
+      ...(Object.keys(extra).length ? { extra: extra as PortalInvoiceExtra } : {}),
     };
   }
 
@@ -1880,17 +1954,32 @@ export class TaxPortalService {
       creator: keep('creator', info.read('Người lập', 'Người lập hóa đơn', 'NguoiLap', 'CreatedBy')),
       otherInfo: keep('otherInfo', info.rest()),
     };
-    // Hóa đơn gốc (TTHDLQuan) nếu chi tiết của cổng có — tên trường theo quy ước "thẻ XML viết thường" ở trên
-    // (tchdon, khmshdclquan, khhdclquan, shdclquan, nlhdclquan), CHƯA đối chiếu với dữ liệu cổng thật; không có thì bỏ qua.
-    const relatedNo = get('shdclquan');
-    if (relatedNo && !invoice.extra.relatedShdon) {
-      const relation = num(get('tchdon'));
-      invoice.extra.relationType = relation === 1 || relation === 2 ? relation : undefined;
-      invoice.extra.relatedKhmshdon = get('khmshdclquan');
-      invoice.extra.relatedKhhdon = get('khhdclquan');
-      invoice.extra.relatedShdon = relatedNo.replace(/^0+(?=\d)/, '');
-      invoice.extra.relatedDate = portalDate(get('nlhdclquan'));
-    }
+    if (!invoice.extra.relatedShdon) Object.assign(invoice.extra, this.originalOf(detail));
+  }
+
+  /**
+   * Hóa đơn gốc mà hóa đơn này thay thế / điều chỉnh, có cả ở dòng danh sách lẫn chi tiết của cổng.
+   * Tên trường lấy từ chính mã giao diện của cổng (29/12/2026): khmshdgoc, khhdgoc, shdgoc, tdlhdgoc, lddctthe (lý do); tchat 2 = thay thế, 3 = điều chỉnh.
+   */
+  private originalOf(row: Record<string, unknown>): Partial<PortalInvoiceExtra> {
+    const number = str(row.shdgoc);
+    const series = str(row.khhdgoc);
+    if (!number || !series) return {};
+    const form = str(row.khmshdgoc);
+    const day = str(row.tdlhdgoc);
+    const date = day ? portalDate(day.length === 10 ? `${day}T00:00:00+07:00` : row.tdlhdgoc) : '';
+    const kind = [num(row.tchat), num(row.tthai)].find((value) => value === 2 || value === 3);
+    const note = str(row.lddctthe);
+    return {
+      relationType: kind === 2 ? 1 : kind === 3 ? 2 : undefined,
+      relatedKhmshdon: form,
+      relatedKhhdon: series,
+      relatedShdon: number.replace(/^0+(?=\d)/, ''),
+      relatedDate: date,
+      relatedNote: note,
+      relatedRef: [form, series, number].filter(Boolean).join('/') + (date ? ` ngày ${date}` : '') + (kind === 2 ? ' (thay thế)' : kind === 3 ? ' (điều chỉnh)' : ''),
+      relatedInvoice: `${kind === 2 ? 'Thay thế' : kind === 3 ? 'Điều chỉnh' : 'Liên quan'} HĐ ${form}${series} số ${number}${date ? ` ngày ${date}` : ''}${note ? ` (${note})` : ''}`,
+    };
   }
 
   /** Ngày ký / ngày cấp mã khác ngày lập (theo quy định phải cùng ngày hoặc cấp mã ngay sau khi ký). */
@@ -1999,11 +2088,13 @@ export class TaxPortalService {
   private job(ownerId: number, id: string) {
     const job = this.jobs.get(id);
     if (!job || job.ownerId !== ownerId) throw new NotFoundException('Không tìm thấy lần lấy hóa đơn (có thể đã hết hạn).');
+    job.usedAt = Date.now();
     return job;
   }
 
   private view(job: PortalJob, withInvoices = true) {
-    const { xml, ownerId: _owner, token: _token, ...rest } = job; // token KHÔNG bao giờ ra ngoài
+    // token KHÔNG bao giờ ra ngoài; nhật ký (tới 5.000 dòng) xem riêng qua queue/:id/log — không gửi kèm mỗi lần hỏi tiến độ.
+    const { xml, ownerId: _owner, token: _token, log: _log, logBase: _logBase, usedAt: _usedAt, ...rest } = job;
     // Đang xếp hàng: cho biết còn mấy người trước mình (0 = sắp tới lượt) và đang có mấy lượt chạy.
     const queueAhead = job.status === 'QUEUED' ? Math.max(0, this.waiting.indexOf(job.id)) : undefined;
     return {
@@ -2032,12 +2123,13 @@ export class TaxPortalService {
         job.phase = verdict.slice(0, 300);
         job.finishedAt = now;
         this.addLog(job, `[Máy chủ] Cắt lượt: ${verdict}`);
+        this.notifyOwner(job, false, verdict);
         this.versionRunnerJob(job, false, verdict.split('\n')[0].slice(0, 300)); // phần đã lấy vẫn trong phiên → chụp bản
         this.running.delete(id);
         this.runnerKeys.delete(id); this.runnerBase.delete(id); this.runnerDetail.delete(id);
         released = true;
       }
-      if (active ? (job.lastSeen || job.createdAt) < now - ACTIVE_TTL_MS : job.createdAt < now - JOB_TTL_MS) {
+      if (active ? (job.lastSeen || job.createdAt) < now - ACTIVE_TTL_MS : Math.max(job.finishedAt || 0, job.usedAt || 0, job.createdAt) < now - JOB_TTL_MS) {
         this.jobs.delete(id);
         this.dequeue(id); // lỡ còn trong hàng chờ thì bỏ ra
         this.running.delete(id);

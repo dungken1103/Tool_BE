@@ -42,8 +42,12 @@ export class InvoiceSessionsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(InvoiceSessionsService.name);
   private timer?: NodeJS.Timeout;
   private cleaning = false;
-  /** Lượt trong bộ nhớ đang đại diện cho từng phiên: dựng lượt mới thì bỏ lượt cũ (tránh mỗi lần mở lại giữ thêm một bản XML). */
-  private readonly jobOfSession = new Map<string, string>();
+  /**
+   * Lượt trong bộ nhớ đang đại diện cho từng phiên của TỪNG NGƯỜI ("userId|sessionId"): dựng lượt mới thì bỏ lượt cũ của chính
+   * người đó (tránh mỗi lần mở lại giữ thêm một bản XML). Phiên dùng chung nhiều người: khóa theo phiên không thôi thì lượt cũ
+   * của người khác bị quên, nằm lại trong bộ nhớ tới lúc hết hạn.
+   */
+  private readonly jobOfSession = new Map<string, { userId: number; jobId: string }>();
 
   constructor(
     private readonly database: DatabaseService,
@@ -162,9 +166,12 @@ export class InvoiceSessionsService implements OnModuleInit, OnModuleDestroy {
     if (!found) throw new NotFoundException('Không tìm thấy phiên hóa đơn.');
     await this.assertCompany(user, found.companyId); // quyền theo công ty của phiên dùng chung
     if (!(await sql.deleteSession(this.pool, id))) throw new NotFoundException('Không tìm thấy phiên hóa đơn.');
-    const job = this.jobOfSession.get(id);
-    if (job) this.portal.dropJob(user.id, job);
-    this.jobOfSession.delete(id);
+    // Bỏ lượt của MỌI người đang mở phiên này.
+    for (const [key, job] of this.jobOfSession) {
+      if (!key.endsWith(`|${id}`)) continue;
+      this.portal.dropJob(job.userId, job.jobId);
+      this.jobOfSession.delete(key);
+    }
     return { ok: true };
   }
 
@@ -185,7 +192,7 @@ export class InvoiceSessionsService implements OnModuleInit, OnModuleDestroy {
     await this.assertCompany(user, companyId);
     const version = await this.snapshot(companyId, year, {
       createdBy: user.name || user.email, source: 'sync', summary: String(input.summary || '').slice(0, 1000), ok: input.ok !== false,
-      fetchMode: input.fetchMode === 'detail' ? 'detail' : input.fetchMode === 'xml' ? 'xml' : '', skipFetched: typeof input.skipFetched === 'boolean' ? input.skipFetched : null,
+      fetchMode: ['xml', 'detail', 'list'].includes(input.fetchMode || '') ? input.fetchMode : '', skipFetched: typeof input.skipFetched === 'boolean' ? input.skipFetched : null,
       log: typeof input.log === 'string' ? input.log : '',
     });
     if (!version) throw new NotFoundException('Không tìm thấy phiên hóa đơn.');
@@ -311,10 +318,11 @@ export class InvoiceSessionsService implements OnModuleInit, OnModuleDestroy {
       expiresAt: new Date(stored.updatedAt.getTime() + days * 86_400_000).toISOString(),
       starred: await sql.starredCount(this.pool, stored.id),
     };
-    const previous = this.jobOfSession.get(stored.id);
-    if (previous) this.portal.dropJob(user.id, previous);
+    const key = `${user.id}|${stored.id}`;
+    const previous = this.jobOfSession.get(key);
+    if (previous) this.portal.dropJob(user.id, previous.jobId);
     const job = this.portal.registerJob(user.id, invoices, xml, `Phiên năm ${stored.year}: ${invoices.length} hóa đơn.`);
-    this.jobOfSession.set(stored.id, job.id);
+    this.jobOfSession.set(key, { userId: user.id, jobId: job.id });
     // Lịch sử thay đổi hóa đơn giữa các lần đồng bộ (mới nhất trước) — bảng "Hóa đơn thay đổi" trên trang phiên.
     return { session, job, changes: stored.changes };
   }

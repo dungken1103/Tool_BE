@@ -260,10 +260,11 @@ export function diffVersions(a: SessionInvoice[], aXml: XmlHashes, b: SessionInv
     if (onlyB.length) tips.push(`Bản mới có ${name} của ${onlyB.sort().map(monthName).join(', ')} mà bản cũ không có — hai lần lấy khác khoảng ngày.`);
     if (onlyA.length) tips.push(`Bản cũ có ${name} của ${onlyA.sort().map(monthName).join(', ')} mà bản mới không có.`);
   }
+  const modeText = (mode: string) => (mode === 'detail' ? '"chỉ xem chi tiết"' : mode === 'list' ? '"chỉ tải tổng hợp"' : '"tải XML"');
   const modeA = meta?.before?.fetchMode;
   const modeB = meta?.after?.fetchMode;
-  if (modeA && modeB && modeA !== modeB) tips.push(`Hai lần lấy khác cách lấy: bản cũ ${modeA === 'detail' ? '"chỉ xem chi tiết"' : '"tải XML"'}, bản mới ${modeB === 'detail' ? '"chỉ xem chi tiết"' : '"tải XML"'} — số liệu từ XML đáng tin hơn.`);
-  if (meta?.after?.skipFetched === true) tips.push('Lần lấy mới để "Bỏ qua hóa đơn đã lấy": hóa đơn cũ chỉ cập nhật trạng thái / tiền theo danh sách cổng, dòng hàng và XML không lấy lại. Muốn đối chiếu kỹ thì cho admin chọn "Lấy lại hết" rồi lấy lại.');
+  if (modeA && modeB && modeA !== modeB) tips.push(`Hai lần lấy khác cách lấy: bản cũ ${modeText(modeA)}, bản mới ${modeText(modeB)} — số liệu từ XML đáng tin hơn.`);
+  if (meta?.after?.skipFetched === true) tips.push('Lần lấy mới là "Chạy gộp phiên cũ": hóa đơn cũ chỉ cập nhật trạng thái / tiền theo danh sách cổng, dòng hàng và XML không lấy lại. Muốn đối chiếu kỹ thì bấm "Tải mới".');
   if (items.some((item) => item.anomaly)) tips.push('Có hóa đơn bất thường (đã cấp mã mà tiền / ngày / MST / XML đổi) — kiểm tra các dòng đánh dấu trước khi ghi sổ.');
   if (!items.length) tips.push('Hai bản giống nhau: cùng hóa đơn, cùng tiền, cùng trạng thái.');
 

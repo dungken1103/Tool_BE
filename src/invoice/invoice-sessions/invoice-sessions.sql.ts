@@ -46,6 +46,14 @@ export async function ensureTables(db: Db) {
       data JSONB NOT NULL
     );
     CREATE INDEX IF NOT EXISTS invoice_session_changes_session ON invoice_session_changes (session_id, detected_at);
+    -- Thông báo lượt máy chạy đã kết thúc, chờ tài khoản đẩy lượt bấm OK (xem rồi thì xóa).
+    CREATE TABLE IF NOT EXISTS invoice_run_notices (
+      id TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      payload JSONB NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS invoice_run_notices_user_idx ON invoice_run_notices (user_id, created_at);
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,

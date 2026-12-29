@@ -45,6 +45,10 @@ interface Context {
 }
 
 const CATALOG_LABELS: Record<string, string> = { customers: 'khách hàng', suppliers: 'nhà cung cấp', employees: 'nhân viên' };
+const LIST_LABELS: Record<string, string> = {
+  customers: 'danh mục khách hàng', suppliers: 'danh mục nhà cung cấp', employees: 'danh mục nhân viên', 'bank-accounts': 'danh sách tài khoản ngân hàng',
+  sales: 'sổ bán hàng', purchases: 'sổ mua hàng', items: 'danh sách hàng hóa, dịch vụ',
+};
 const EXPORT_LABELS: Record<string, string> = {
   receipts: 'Phiếu thu tiền gửi',
   payments: 'Phiếu chi tiền gửi',
@@ -53,8 +57,13 @@ const EXPORT_LABELS: Record<string, string> = {
   'new-objects': 'Danh sách đối tượng mới',
   statement: 'Sao kê chi tiết',
   all: 'Sao kê + chứng từ (.zip)',
+  'purchase-voucher': 'Chứng từ mua hàng',
+  'purchase-voucher-sme': 'Chứng từ mua hàng (.zip)',
+  'sales-voucher': 'Chứng từ bán hàng',
+  rows: 'Bảng kê',
+  'catalog-templates': 'Danh mục mới (.zip)',
 };
-const FEATURE_LABELS: Record<string, string> = { statement: 'Sao kê ngân hàng', invoices: 'Hóa đơn điện tử', invoiceSync: 'Đồng bộ hóa đơn', labor: 'Thông tin người lao động', stockIssue: 'Phiếu xuất kho PDF → Excel' };
+const FEATURE_LABELS: Record<string, string> = { statement: 'Sao kê ngân hàng', invoices: 'Hóa đơn điện tử', invoiceSync: 'Đồng bộ hóa đơn', labor: 'Thông tin người lao động', stockIssue: 'Phiếu xuất kho PDF → Excel', compare: 'So sánh file hóa đơn', debt: 'Đối soát công nợ' };
 const CONTROL_LABELS: Record<string, string> = { pause: 'Tạm dừng', resume: 'Tiếp tục', cancel: 'Hủy' };
 const INVOICE_KINDS: Record<string, string> = { purchase: 'mua vào', sold: 'bán ra' };
 const UPLOAD_GROUPS: Record<string, string> = { purchase: 'mua vào', sold: 'bán ra', files: '' };
@@ -104,6 +113,8 @@ function exportSummary(kind: string, body: Body, download: string) {
     ].filter(Boolean);
     return `Xuất file ${file} gồm: ${parts.join(', ') || '(trống)'}`;
   }
+  if (kind === 'purchase-voucher-sme') return `Xuất file ${file} (nhập kho ${count(body?.stockRows)} dòng, không qua kho ${count(body?.noStockRows)} dòng)`;
+  if (kind === 'catalog-templates') return `Xuất file ${file} (${count(body?.suppliers)} nhà cung cấp, ${count(body?.customers)} khách hàng, ${count(body?.items)} hàng hóa)`;
   return `Xuất file ${file} (${rows} dòng)`;
 }
 
@@ -116,6 +127,8 @@ const READ_ONLY = new Set([
   'POST /tax-portal/sync/:id/purchase-rows',
   'POST /companies/rules/import',
   'POST /compare/parse',
+  'POST /statement/transfers',
+  'POST /system-update/check',
   'POST /stock-issue/excel-layout',
   'POST /stock-issue/excel-sample',
   'POST /stock-issue/doc-prompt',
@@ -154,6 +167,9 @@ export function describe(method: string, routePath: string, request: AuthRequest
     case 'POST /companies': return { action: 'company.create', summary: `Tạo công ty "${String(body?.name || '')}"`, entityType: 'company', entityId: (result as { id?: string })?.id };
     case 'PUT /companies/:id/tax-code': return { action: 'company.tax_code', summary: `Gắn MST ${String(body?.taxCode || '(bỏ)')} cho công ty "${before?.name || '?'}"`, ...company };
     case 'PATCH /companies/:id': return { action: 'company.rename', summary: `Đổi tên công ty "${before?.name || '?'}" → "${String(body?.name || '')}"`, ...company };
+    case 'DELETE /companies/:id': return { action: 'company.delete', summary: `Xóa công ty "${before?.name || (result as { name?: string })?.name || '?'}" (vào thùng rác, khôi phục được)`, ...company };
+    case 'POST /companies/trash/:id/restore': return { action: 'company.restore', summary: `Khôi phục công ty "${(result as { name?: string })?.name || '?'}" từ thùng rác`, ...company };
+    case 'PUT /companies/:id/lists/:kind': return { action: 'company.list_save', summary: `Sửa ${LIST_LABELS[params.kind] || params.kind} trên bảng (${count(body?.rows)} dòng)`, ...company };
     case 'POST /companies/:id/catalog/:kind': {
       const key = params.kind as 'customers' | 'suppliers' | 'employees';
       const label = CATALOG_LABELS[params.kind] || params.kind;
@@ -189,7 +205,12 @@ export function describe(method: string, routePath: string, request: AuthRequest
     case 'POST /export/cash-payments':
     case 'POST /export/new-objects':
     case 'POST /export/statement':
-    case 'POST /export/all': {
+    case 'POST /export/all':
+    case 'POST /export/purchase-voucher':
+    case 'POST /export/purchase-voucher-sme':
+    case 'POST /export/sales-voucher':
+    case 'POST /export/rows':
+    case 'POST /export/catalog-templates': {
       const kind = params.kind || routePath.split('/').pop() || '';
       return { action: `export.${kind}`, summary: exportSummary(kind, body, download) };
     }
@@ -212,9 +233,13 @@ export function describe(method: string, routePath: string, request: AuthRequest
     case 'DELETE /labor/surnames/:id': return { action: 'labor.surname_delete', summary: `Xóa họ #${params.id} khỏi bảng họ`, entityType: 'labor_surname', entityId: params.id };
     case 'PUT /stock-issue/forms/:companyId': return { action: 'stock_issue.form_save', summary: `Lưu mẫu đọc phiếu xuất kho PDF (${String(body?.source || 'manual')}${body?.sampleName ? `, phiếu mẫu ${String(body.sampleName)}` : ''})`, entityType: 'company', entityId: params.companyId };
     case 'DELETE /stock-issue/forms/:companyId': return { action: 'stock_issue.form_delete', summary: 'Xóa mẫu đọc phiếu xuất kho PDF', entityType: 'company', entityId: params.companyId };
+    case 'PUT /debt/forms/:companyId': return { action: 'debt.form_save', summary: `Lưu mẫu cột ${body?.kind === 'sales' ? 'danh sách hóa đơn bán ra' : 'sao kê'} của Đối soát công nợ (${String(body?.sampleName || '')})`, entityType: 'company', entityId: params.companyId };
+    case 'DELETE /debt/forms/:companyId/:id': return { action: 'debt.form_delete', summary: 'Xóa mẫu cột của Đối soát công nợ', entityType: 'company', entityId: params.companyId };
     case 'POST /stock-issue/learn': return { action: 'stock_issue.learn', summary: `AI đọc phiếu xuất kho mẫu để lập mẫu đọc (${count(body?.lines)} dòng chữ)` };
     case 'POST /stock-issue/export': return { action: 'stock_issue.export', summary: `Xuất file ${download || 'Phieu_Xuat_Kho.xlsx'} (${count(body?.slips)} phiếu xuất kho)` };
     case 'POST /stock-issue/learn-doc': return { action: 'stock_issue.learn_doc', summary: 'AI đọc PDF mẫu + Excel mẫu để lập mẫu đọc tổng quát' };
+    case 'POST /stock-issue/learn-scan': return { action: 'stock_issue.learn_scan', summary: 'AI đọc phiếu mẫu ảnh chụp để lập mẫu đọc' };
+    case 'POST /stock-issue/read-scan': return { action: 'stock_issue.read_scan', summary: `Đọc trang giấy tờ ảnh chụp bằng AI: ${uploads(request).length} trang`, entityType: 'company', entityId: String(body?.companyId || '') };
     case 'POST /stock-issue/export-doc': return { action: 'stock_issue.export_doc', summary: `Xuất file ${download || 'Tong_hop.xlsx'} (mẫu tổng quát)` };
     case 'POST /labor/export': return { action: 'labor.export', summary: `Xuất file ${download || 'THONG_TIN_NGUOI_LAO_DONG.xlsx'} (${count(body?.rows)} người lao động)` };
 
@@ -241,7 +266,9 @@ export function describe(method: string, routePath: string, request: AuthRequest
     // Nhân viên đẩy lượt cho máy chủ chạy (KHÔNG ghi mật khẩu).
     case 'POST /tax-portal/push': {
       const kinds = ((body?.kinds as string[]) || []).map((kind) => INVOICE_KINDS[kind] || kind).join(', ') || '?';
-      return { action: 'invoice_sync.push', summary: `Đẩy lượt lấy hóa đơn ${kinds} lên máy chủ chạy: ${String(body?.companyName || '')} (MST ${String(body?.username || '?')}), ${String(body?.from || '?')} → ${String(body?.to || '?')}`, entityType: 'company', entityId: String(body?.companyId || '') || undefined };
+      // Tên công ty lấy từ lượt máy chủ đã nhận (đã kiểm theo companyId); tên trình duyệt gửi lên không tin được. Lỗi thì câu báo lỗi đã nêu rõ.
+      const company = (result as { companyName?: string } | undefined)?.companyName;
+      return { action: 'invoice_sync.push', summary: `Đẩy lượt lấy hóa đơn ${kinds} lên máy chủ chạy: ${company ? `${company} ` : ''}(MST ${String(body?.username || '?')}), ${String(body?.from || '?')} → ${String(body?.to || '?')}`, entityType: 'company', entityId: String(body?.companyId || '') || undefined };
     }
     // Máy chạy hỏi việc mỗi 10 giây / báo tiến độ mỗi 30 giây: không ghi (lượt đã có 1 dòng riêng, cập nhật bên dưới).
     case 'POST /tax-portal/runner/claim': {
@@ -252,6 +279,7 @@ export function describe(method: string, routePath: string, request: AuthRequest
       return { action: RUNNER_ACTION, summary: `Máy chạy hóa đơn: ${label} — đang chạy`, entityType: 'runner_job', entityId: String(job.id), coalesce: true, coalesceMinutes: RUNNER_COALESCE_MINUTES };
     }
     case 'POST /tax-portal/runner/:id/progress': return null;
+    case 'POST /tax-portal/notices/:id/seen': return null; // bấm OK bảng báo lượt xong
     case 'POST /tax-portal/runner/:id/import': {
       const saved = (result as { saved?: number } | undefined)?.saved;
       return { action: RUNNER_ACTION, summary: `Máy chạy hóa đơn: ${runnerLabel(params.id)} — đang chạy${saved !== undefined ? `, đã lưu ${saved} hóa đơn vào phiên` : ''}`, entityType: 'runner_job', entityId: params.id, coalesce: true, coalesceMinutes: RUNNER_COALESCE_MINUTES };
@@ -260,11 +288,13 @@ export function describe(method: string, routePath: string, request: AuthRequest
       const outcome = body?.ok ? `XONG${body?.summary ? `: ${firstLine(body.summary)}` : ''}` : `LỖI: ${firstLine(body?.error) || 'không rõ'}`;
       return { action: RUNNER_ACTION, summary: `Máy chạy hóa đơn: ${runnerLabel(params.id)} — ${outcome}`, entityType: 'runner_job', entityId: params.id, coalesce: true, coalesceMinutes: RUNNER_COALESCE_MINUTES };
     }
+    case 'POST /tax-portal/queue/:id/stop': return { action: 'invoice_sync.stop', summary: `Dừng lượt lấy hóa đơn trong hàng chờ: ${runnerLabel(params.id)}`, entityType: 'runner_job', entityId: params.id };
     case 'PUT /tax-portal/fetch-mode': return { action: 'invoice_sync.fetch_mode', summary: `Đổi cách máy chạy lấy hóa đơn sang ${body?.mode === 'detail' ? 'chỉ xem chi tiết (không tải XML)' : 'tải XML'}` };
     case 'PUT /tax-portal/show-no-xml': return { action: 'invoice_sync.show_no_xml', summary: body?.show === false ? 'Ẩn thẻ "Không có XML" với nhân viên' : 'Hiện thẻ "Không có XML" với nhân viên' };
     case 'PUT /tax-portal/skip-fetched': return { action: 'invoice_sync.skip_fetched', summary: body?.skip === false ? 'Tắt bỏ qua hóa đơn đã lấy (lấy lại hết từ cổng)' : 'Bật bỏ qua hóa đơn đã lấy' };
     case 'PUT /tax-portal/mode': return { action: 'invoice_sync.mode', summary: `Chuyển chế độ lấy hóa đơn sang ${body?.mode === 'server' ? 'máy chủ tự chạy' : 'tiện ích trên máy nhân viên'}` };
 
+    case 'PUT /features/admin/:id': return { action: 'feature.visibility_admin', summary: `${body?.visible ? 'Hiện' : 'Ẩn'} card "${FEATURE_LABELS[params.id] || params.id}" với tài khoản quản trị`, entityType: 'feature', entityId: params.id };
     case 'PUT /features/:id': return { action: 'feature.visibility', summary: `${body?.visible ? 'Hiện' : 'Ẩn'} card "${FEATURE_LABELS[params.id] || params.id}" trên trang chủ`, entityType: 'feature', entityId: params.id };
 
     case 'POST /extensions/:slot': return { action: 'extension.upload', summary: `Đẩy tệp tiện ích (${params.slot}): ${fileNames(request)}`, entityType: 'extension', entityId: params.slot };

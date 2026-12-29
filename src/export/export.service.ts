@@ -22,6 +22,8 @@ const PURCHASE_TEMPLATES: Partial<Record<ExportFormat, typeof ASP_PURCHASE_TEMPL
 
 const TEMPLATE_DIR = path.resolve(__dirname, '..', '..', 'templates');
 const MONEY_FORMAT = '#,##0';
+/** Số lẻ (số lượng 1,5; đơn giá 1.234,56): '#,##0' làm Excel hiện tròn thành 2 / 1.235 dù ô vẫn giữ số đúng → hiện đủ phần lẻ. */
+const DECIMAL_FORMAT = '#,##0.####';
 const DATE_FORMAT = 'dd/mm/yyyy';
 const VOUCHER_KINDS: VoucherKind[] = ['receipts', 'payments', 'cashReceipts', 'cashPayments'];
 
@@ -158,7 +160,7 @@ export class ExportService {
       case 'number': {
         const number = Number(value);
         cell.value = Number.isFinite(number) ? number : String(value);
-        if (column.key !== 'vatRate' && column.key !== 'otherTaxRate') cell.numFmt = MONEY_FORMAT;
+        if (column.key !== 'vatRate' && column.key !== 'otherTaxRate') cell.numFmt = Number.isFinite(number) && !Number.isInteger(number) ? DECIMAL_FORMAT : MONEY_FORMAT;
         break;
       }
       case 'account':

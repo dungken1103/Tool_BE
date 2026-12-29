@@ -155,6 +155,25 @@ function pointsTo(from: SessionInvoice, relation: Relation, target: SessionInvoi
 }
 
 const label = (invoice: SessionInvoice) => `${invoice.khmshdon}${invoice.khhdon} số ${invoice.shdon}${invoice.issueDate ? ` ngày ${invoice.issueDate}` : ''}`;
+/** Hóa đơn gốc → các hóa đơn (trong cùng danh sách) đã thay thế / điều chỉnh nó: "Bị thay thế bởi 1/C26TAA/115 ngày 10/01/2026". */
+export function laterInvoices<T extends object>(invoices: T[]): Map<T, string[]> {
+  const all = invoices as unknown as SessionInvoice[];
+  const place = (kind: unknown, seller: unknown, series: unknown, number: unknown) => [kind, text(seller), text(series).toUpperCase(), stripZeros(text(number))].join('|');
+  const byNumber = new Map<string, SessionInvoice[]>();
+  for (const invoice of all) {
+    const key = place(invoice.kind, invoice.sellerTaxCode, invoice.khhdon, invoice.shdon);
+    byNumber.set(key, [...(byNumber.get(key) || []), invoice]);
+  }
+  const found = new Map<T, string[]>();
+  for (const by of all) {
+    const relation = relationOf(by);
+    const original = relation && byNumber.get(place(by.kind, by.sellerTaxCode, relation.khhdon, relation.shdon))?.find((invoice) => pointsTo(by, relation, invoice));
+    if (!relation || !original) continue;
+    const key = original as unknown as T;
+    found.set(key, [...(found.get(key) || []), `Bị ${relation.type === 1 ? 'thay thế' : 'điều chỉnh'} bởi ${[by.khmshdon, by.khhdon, by.shdon].filter(Boolean).join('/')}${by.issueDate ? ` ngày ${by.issueDate}` : ''}`]);
+  }
+  return found;
+}
 const noteOf = (invoice: SessionInvoice, relation: Relation) => relation.note || text(extraOf(invoice).xmlNote);
 
 /** Ghi chú có chữ "giảm" mà phần điều chỉnh lại là số dương → có thể nhà cung cấp ghi số dương cho điều chỉnh giảm. */
@@ -254,6 +273,14 @@ export function mergeWithChanges<T extends SessionInvoice>(existing: T[], incomi
       diffs.push({ at, field: spec.field, label: spec.label, type: spec.type, before: a, after: b });
     }
     if (old.fromXmlOnly && !xmlOnly) delete (next as Record<string, unknown>).fromXmlOnly; // đã có dòng danh sách cổng
+    // Hóa đơn lấy từ trước chưa có số hóa đơn gốc (hoặc bản mới thiếu) → bổ sung, không cần tải lại chi tiết.
+    if (!relationOf(next)) {
+      const source = [fresh, old].find((invoice) => relationOf(invoice));
+      if (source) {
+        const related = Object.fromEntries(Object.entries(extraOf(source)).filter(([name]) => name.startsWith('related') || name === 'relationType'));
+        next = { ...next, extra: { ...extraOf(next), ...related } };
+      }
+    }
     result[at] = next;
     if (!relationOf(old) && relationOf(next)) linked.push(at);
   }

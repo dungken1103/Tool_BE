@@ -1,6 +1,6 @@
 import JSZip from 'jszip';
-import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Param, Post, Put, Res, UploadedFile, UseInterceptors } from '@nestjs/common';
-import { FileInterceptor } from '@nestjs/platform-express';
+import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Param, Post, Put, Res, UploadedFile, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { FileFieldsInterceptor, FileInterceptor, FilesInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { memoryStorage } from 'multer';
 import { loadUploadedWorkbook } from '../core/common/excel-file';
@@ -15,6 +15,8 @@ import { cleanLayout, cleanSlip } from './stock-issue.types';
 
 const MAX_SLIPS = 3000;
 const MAX_LINES = 60000;
+/** Số trang ảnh tối đa mỗi lượt AI (web tự chia lô, khớp SCAN_BATCH ở web). */
+const MAX_SCANS = 4;
 
 /** Trường JSON trong form multipart (lines, feedback). */
 const parseJsonField = (value: unknown) => {
@@ -23,7 +25,7 @@ const parseJsonField = (value: unknown) => {
 };
 
 /**
- * Phiếu xuất kho PDF → Excel (thử nghiệm, mặc định chỉ admin thấy thẻ). File PDF đọc ngay trên trình duyệt;
+ * Phiếu xuất kho PDF → Excel (thử nghiệm, mặc định chỉ admin thấy thẻ). File PDF có chữ đọc ngay trên trình duyệt, chỉ trang là ảnh chụp mới gửi lên cho AI đọc;
  * máy chủ chỉ giữ "mẫu đọc" của từng công ty, gọi AI khi lập mẫu và dựng file Excel.
  */
 @Controller('stock-issue')
@@ -89,6 +91,28 @@ export class StockIssueController {
   @UseInterceptors(FileInterceptor('excel', { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
   learnDoc(@UploadedFile() excel: Express.Multer.File, @Body() body: { lines?: unknown; feedback?: unknown }) {
     return this.service.learnDoc(parseJsonField(body?.lines), excel?.buffer, parseJsonField(body?.feedback));
+  }
+
+  /** Phiếu mẫu là ảnh chụp / scan (files) + Excel mẫu (excel, không bắt buộc) → mẫu đọc. Một lượt AI. */
+  @StaffOnly()
+  @Post('learn-scan')
+  @UseInterceptors(FileFieldsInterceptor([{ name: 'files', maxCount: 2 }, { name: 'excel', maxCount: 1 }], { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
+  learnScan(@UploadedFiles() uploaded: { files?: Express.Multer.File[]; excel?: Express.Multer.File[] }) {
+    const files = uploaded?.files ?? [];
+    if (!files.length) throw new BadRequestException('Chưa có ảnh phiếu mẫu.');
+    if (files.some((file) => !/^image\/(jpeg|png|webp)$/i.test(file.mimetype))) throw new BadRequestException('Chỉ nhận ảnh JPG / PNG / WEBP.');
+    return this.service.learnScan(files, uploaded.excel?.[0]?.buffer);
+  }
+
+  /** Trang PDF là ảnh chụp / scan (web tự nhận ra) → AI nhìn ảnh, chép theo các thông tin trong mẫu đọc của công ty. */
+  @Post('read-scan')
+  @UseInterceptors(FilesInterceptor('files', MAX_SCANS, { storage: memoryStorage(), limits: { fileSize: 15 * 1024 * 1024, files: MAX_SCANS } }))
+  async readScan(@UploadedFiles() files: Express.Multer.File[], @Body() body: { companyId?: unknown; spec?: unknown }, @CurrentUser() user: UserView) {
+    if (typeof body?.companyId !== 'string' || !body.companyId) throw new BadRequestException('Chưa chọn công ty.');
+    await this.assertCompany(user, body.companyId);
+    if (!files?.length) throw new BadRequestException('Chưa có trang ảnh nào.');
+    if (files.some((file) => !/^image\/(jpeg|png|webp)$/i.test(file.mimetype))) throw new BadRequestException('Chỉ nhận ảnh JPG / PNG / WEBP.');
+    return this.service.readScan(files, parseJsonField(body.spec));
   }
 
   /** Xuất Excel theo mẫu tổng quát: web gửi sẵn dữ liệu từng sheet (đọc PDF ở trình duyệt). */

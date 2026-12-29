@@ -4,7 +4,10 @@ import type { Request, Response } from 'express';
 import { memoryStorage } from 'multer';
 import JSZip from 'jszip';
 import { AdminOnly, CurrentUser, Public, StaffOnly } from '../../core/auth/auth.guard';
+import { AuthService } from '../../core/auth/auth.service';
 import { UserView, isStaff } from '../../core/auth/auth.types';
+import { CompanyService } from '../../company/company.service';
+import { assertPushTarget } from './push-target';
 import { InvoiceKind, TaxPortalService } from './taxportal.service';
 import { ExportService } from '../../export/export.service';
 import { formatOf } from '../../export/voucher-templates';
@@ -19,6 +22,8 @@ export class TaxPortalController {
   constructor(
     private readonly portal: TaxPortalService,
     private readonly exports: ExportService,
+    private readonly companies: CompanyService,
+    private readonly auth: AuthService,
   ) {}
 
   @Get('captcha')
@@ -48,11 +53,12 @@ export class TaxPortalController {
 
   /** Nhân viên đẩy lượt lấy hóa đơn: MST + mật khẩu + tên công ty + ngày. Máy chủ tự đăng nhập, mật khẩu KHÔNG lưu. */
   @Post('push')
-  push(
+  async push(
     @CurrentUser() user: UserView,
-    @Body() body: { username?: string; password?: string; companyName?: string; companyId?: string; year?: number; kinds?: InvoiceKind[]; from?: string; to?: string; details?: boolean; xml?: boolean; check?: string },
+    @Body() body: { username?: string; password?: string; companyName?: string; companyId?: string; year?: number; kinds?: InvoiceKind[]; from?: string; to?: string; details?: boolean; xml?: boolean; check?: string; fetchMode?: string; fresh?: boolean },
   ) {
-    return this.portal.pushSync({ id: user.id, name: user.name }, body || {});
+    const company = assertPushTarget(await this.auth.companyIdsFor(user), await this.companies.list(), body?.companyId, body?.username);
+    return this.portal.pushSync({ id: user.id, name: user.name }, { ...body, companyName: company.name });
   }
 
   // ---- Máy chạy: trang "Máy chạy hóa đơn" mở trong Chrome thật trên máy chủ (có tiện ích đồng bộ), tài khoản admin ----
@@ -112,8 +118,19 @@ export class TaxPortalController {
 
   @StaffOnly()
   @Post('runner/:id/finish')
-  runnerFinish(@Param('id') id: string, @Body() body: { ok?: boolean; error?: string; summary?: string; lines?: unknown[] }) {
+  runnerFinish(@Param('id') id: string, @Body() body: { ok?: boolean; error?: string; summary?: string; lines?: unknown[]; missing?: unknown }) {
     return this.portal.runnerFinish(id, body || {});
+  }
+
+  /** Lượt đã đẩy vừa kết thúc mà tài khoản này chưa bấm OK. Người khác không thấy. */
+  @Get('notices')
+  notices(@CurrentUser() user: UserView) {
+    return this.portal.notices(user.id);
+  }
+
+  @Post('notices/:id/seen')
+  noticeSeen(@CurrentUser() user: UserView, @Param('id') id: string) {
+    return this.portal.noticeSeen(user.id, id);
   }
 
   /** Danh sách hàng chờ — mọi nhân viên thấy hết (không kèm mật khẩu / hóa đơn). */

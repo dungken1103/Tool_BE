@@ -6,6 +6,7 @@ import { COLUMN_KEYS, FIELD_KEYS, FormRule, StoredForm, cleanRule } from './stoc
 import { DOC_INSTRUCTION, DOC_SCHEMA, docChatPrompt, docPrompt } from './stock-issue.doc-ai';
 import { SheetMatch, docMatchTable } from './stock-issue.doc-match';
 import { DocRule, ExcelSample, cleanDocRule, excelForAi, excelSample, isDocRule, readExcelBook } from './stock-issue.doc';
+import { LEARN_SCAN_INSTRUCTION, LEARN_SCAN_SCHEMA, SCAN_INSTRUCTION, ScanPageResult, cleanPages, cleanSpec, learnedRule, scanRequest, scanSchema } from './stock-issue.scan';
 import type { WorkBook } from 'xlsx';
 
 const SOURCES: StoredForm['source'][] = ['auto', 'ai', 'manual', 'copy'];
@@ -210,6 +211,43 @@ export class StockIssueService implements OnModuleInit {
     const answered = [...calls].reverse().find((call) => call.result === 'ok');
     const ai: LearnAiInfo = { model: answered?.model ?? null, seconds: Math.round((Date.now() - started) / 1000), calls };
     return { rule: cleanDocRule({ ...response, kind: 'doc' }), excel: sample, ai };
+  }
+
+  /** Trang ảnh chụp / scan: AI nhìn ảnh, chép các thông tin mẫu của công ty cần (1 lượt AI cho cả lô ảnh). Ảnh không lưu lại. */
+  async readScan(files: Express.Multer.File[], rawSpec: unknown): Promise<{ pages: ScanPageResult[]; model: string | null }> {
+    const spec = cleanSpec(rawSpec);
+    if (!spec.fields.length && !spec.items.length) throw new BadRequestException('Mẫu đọc của công ty chưa có thông tin nào cần lấy — sửa mẫu trước.');
+    await this.gemini.assertConfigured();
+    const parts = files.flatMap((file, index) => [
+      { text: `Ảnh ${index}:` },
+      { inlineData: { mimeType: file.mimetype, data: file.buffer.toString('base64') } },
+    ]);
+    const calls: GeminiTrace[] = [];
+    const response = await this.gemini.generateJson<unknown>([...parts, { text: scanRequest(spec, files.length) }], scanSchema(spec), SCAN_INSTRUCTION, calls);
+    return { pages: cleanPages(response, spec, files.length), model: [...calls].reverse().find((call) => call.result === 'ok')?.model ?? null };
+  }
+
+  /** Phiếu mẫu là ảnh chụp (kèm Excel mẫu nếu có) → AI nhìn ảnh lập mẫu đọc và đọc thử luôn trang đầu (1 lượt AI). */
+  async learnScan(files: Express.Multer.File[], excel?: Buffer): Promise<{ rule: DocRule; sample: { fields: Record<string, string>; items: Record<string, string>[] }; model: string | null }> {
+    let excelText = '';
+    if (excel?.length) {
+      try {
+        excelText = excelForAi(readExcelBook(excel), 30);
+      } catch {
+        throw new BadRequestException('Không đọc được file Excel mẫu (.xlsx / .xls).');
+      }
+    }
+    await this.gemini.assertConfigured();
+    const calls: GeminiTrace[] = [];
+    const response = await this.gemini.generateJson<unknown>([
+      ...files.flatMap((file, index) => [{ text: `Ảnh ${index}:` }, { inlineData: { mimeType: file.mimetype, data: file.buffer.toString('base64') } }]),
+      { text: excelText ? `File Excel mẫu công ty muốn nhận:\n${excelText}` : 'Không có file Excel mẫu.' },
+      { text: 'Lập mẫu đọc cho loại giấy tờ này.' },
+    ], LEARN_SCAN_SCHEMA, LEARN_SCAN_INSTRUCTION, calls);
+    const { rule: raw, sample } = learnedRule(response);
+    const rule = cleanDocRule(raw);
+    if (!rule.sheets.length || (!rule.fields.length && !rule.items)) throw new BadRequestException('AI chưa nhận ra loại giấy tờ này — chọn ảnh rõ hơn rồi thử lại.');
+    return { rule, sample, model: [...calls].reverse().find((call) => call.result === 'ok')?.model ?? null };
   }
 
   /** Phiếu kho dạng bảng hàng: một lần gọi AI đọc chữ của phiếu mẫu (không gửi file PDF) → mẫu đọc. */
